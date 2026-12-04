@@ -45,6 +45,33 @@ def test_resume_reproduces_the_uninterrupted_result(tmp_path):
     assert np.allclose(np.array(resumed.keys), np.array(whole.keys))
 
 
+def test_a_write_that_dies_leaves_the_previous_checkpoint(tmp_path, monkeypatch):
+    """The checkpoint is rewritten whole at every save. Killed mid-write (a time limit), a direct
+    write leaves a truncated archive and every node is lost, not the last round."""
+    checkpoint = str(tmp_path / 'nodes.npz')
+    first = TrainingSet(target, NODES[:4], ['a', 'b'], checkpoint=checkpoint)
+    assert first.run()
+    assert not list(tmp_path.glob('*.tmp.npz'))     # the temporary file is renamed, not left behind
+
+    savez = np.savez
+
+    def dying(fn, **arrays):
+        savez(fn, **arrays)
+        with open(fn, 'r+b') as file:                # what a kill leaves: part of the archive
+            file.truncate(100)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(np, 'savez', dying)
+    second = TrainingSet(target, NODES, ['a', 'b'], checkpoint=checkpoint)
+    with pytest.raises(KeyboardInterrupt):
+        second.run()
+    monkeypatch.setattr(np, 'savez', savez)
+
+    resumed = TrainingSet(target, NODES, ['a', 'b'], checkpoint=checkpoint)
+    assert len(resumed._load()) == 4                 # the first run's checkpoint, intact
+    assert resumed.run() and resumed.done == len(NODES)
+
+
 def test_a_failing_node_is_reported_not_swallowed():
     def flaky(params):
         if params['a'] > 0.5:

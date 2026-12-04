@@ -181,9 +181,22 @@ class TrainingSet(object):
         return {tuple(np.round(row, 12)) for row in keys}
 
     def _save(self):
+        """Write the checkpoint through a temporary file and a rename.
+
+        A run killed while writing (a time limit, an ``scancel``) then leaves the previous
+        checkpoint rather than a truncated archive the next run cannot read -- which would lose
+        every node, not the last round. The window is not small: the whole set is rewritten at
+        each save, seconds for a set of several GB, once per round.
+        """
         if self.checkpoint:
-            np.savez(self.checkpoint, nodes=np.array(self.keys),
+            # the name numpy itself would write to (it appends '.npz' when missing)
+            target = str(self.checkpoint)
+            if not target.endswith('.npz'):
+                target += '.npz'
+            tmp = target[:-len('.npz')] + '.tmp.npz'
+            np.savez(tmp, nodes=np.array(self.keys),
                      **{name: np.array(value) for name, value in self.values.items()})
+            os.replace(tmp, target)
 
     @property
     def done(self):
@@ -223,7 +236,12 @@ class TrainingSet(object):
             # always evaluate at least one node per run: a budget shorter than a single
             # evaluation would otherwise make every run a no-op, and resumption would never
             # terminate. Guaranteed forward progress is the point of chunking.
-            if index and self.chunk is not None and time.time() - started > self.chunk:
+            stop = bool(index and self.chunk is not None and time.time() - started > self.chunk)
+            if self.chunk is not None and self.mpicomm is not None and self.mpicomm.size > 1:
+                # one clock decides: each rank reading its own could leave some in the next
+                # round's exchange and the others out of the loop
+                stop = self.mpicomm.bcast(stop if rank == 0 else None, root=0)
+            if stop:
                 if rank == 0:
                     self.logger.info(f'time budget reached at {self.done}/{len(self.nodes)} '
                                      f'nodes; rerun to continue')
@@ -249,6 +267,12 @@ class TrainingSet(object):
 
         if rank == 0:
             self._save()
+        if self.mpicomm is not None and self.mpicomm.size > 1:
+            # Every rank leaves together, once the final checkpoint is on disk. A rank that
+            # returned at once raised "training incomplete" (a time budget) while rank 0 was still
+            # writing; srun killed the step on the first failed task, and the round just evaluated
+            # went with the write -- 512 CMB nodes, 0.9 node-hours, on 2026-12-02.
+            self.mpicomm.Barrier()
         if rank == 0:
             self.logger.info(f'training {"complete" if self.complete else "partial"} '
                              f'({self.done}/{len(self.nodes)} nodes)')
