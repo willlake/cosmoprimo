@@ -1165,6 +1165,7 @@ class FourierEmulator(SectionEmulator):
     ----------
     k : array, default=None
         Wavenumbers, :math:`h/\mathrm{Mpc}`. 512 points log-spaced over 1e-4 to 10 by default.
+        The grid the spectra are served on; ``dilate_kmax`` stores them on a longer one.
 
         This grid is settled at training time, so every consumer reads the spectrum back through
         :class:`~cosmoprimo.interpolator.PowerSpectrumInterpolator2D` rather than on its own
@@ -1215,6 +1216,44 @@ class FourierEmulator(SectionEmulator):
         removes grows with the box while the resampling error does not, and on a box three times
         wider the same switch was worth 19x in desilike's FOLPS emulator -- so turn it on with a
         dense ``k`` and a wide ``h``, and leave it off otherwise.
+    dilate_kmax : float, default=None
+        With ``dilate``, store the spectra on ``k`` continued past its last point, at its own last
+        spacing in :math:`\ln k`, up to this wavenumber, and serve them on ``k`` alone: the engine
+        is asked for the longer grid, the fit is made on it and :meth:`predict` returns it
+        (:attr:`kstored`), and only the spline every consumer reads is cut back to ``k``.
+
+        For :math:`h > h_\mathrm{fid}` the dilation reads the served row :math:`k` at :math:`k s`,
+        so the rows above ``k[-1] / s`` read past the grid, where
+        :func:`~.analytic.resample_dilated` continues each column as a straight line in
+        :math:`\ln k`. Through a spectrum falling as :math:`k^{-2.65}` that line reaches zero at
+        :math:`s = 1.32` (h = 0.888 for the DESI fiducial), and one non-positive entry makes the
+        log-log spline serve nan at every k. Below that the tail is finite but wrong: those rows
+        were 23% low at h = 0.75 and a factor 3.3 low at h = 0.85 (Eisenstein-Hu, k to 10 h/Mpc,
+        DESI-DR2-MG CosmoPolyEmu 2026-11-12), and perturbation theory's loop integrals read the
+        linear spectrum that far. Stored to ``dilate_kmax``, every served row is read off computed
+        values for :math:`s \le` ``dilate_kmax / k[-1]``; twice ``k[-1]`` reaches h = 1.35 there.
+        Same measurement over h in [0.5, 1.0]: finite everywhere, the top rows 1.7e-5 from the
+        truth, and identical to the short grid wherever that one reads no tail. ``log`` cannot go
+        negative either, but its tail is still an extrapolation: 0.2% to 1.2% off there, 2e-5 with
+        this option as well.
+
+        Where :math:`h` stays on the grid (a composite whose other sections need it), training
+        reads each node's rows at :math:`k / s` as well, so the nodes below :math:`h_\mathrm{fid}`
+        fit tail values in the top rows even for predictions that read none: 0.5-1.5% at k = 1-10
+        for h <= h_fid on the same box, 1e-4 at most with this option. Every row a prediction
+        reads is computed at every node once ``dilate_kmax`` exceeds :math:`k_\mathrm{max}
+        h_\mathrm{max} / h_\mathrm{min}` by a few rows (18 h/Mpc for h in [0.5, 0.9]); at exactly
+        that, 20 for h in [0.5, 1.0], the top rows were still 3e-3 off at h = 1.0.
+
+        The engine has to compute that far (a Boltzmann code's ``kmax_pk`` at least the top of
+        :attr:`kstored`), which :meth:`extract` checks: past its own table a spectrum is the
+        interpolator's extrapolation, 1.5-2.2% off at 20 h/Mpc from mochi_class's table at
+        ``kmax_pk = 10``. Raising ``kmax_pk`` from 10 to 25 left mochi_class's spectrum at
+        k = 0.02-0.2 unchanged to the last bit and moved k >= 1 by 6e-5 at most, and cost about
+        twice the time per node (DESI-DR2-MG CosmoPolyEmu, 2026-11-30). Only the top end is
+        extended; for :math:`h < h_\mathrm{fid}` the read leaves the grid below ``k[0]`` instead,
+        which at h = 0.5 concerns the rows below 1.35e-4. Ignored without ``dilate``. Saved with
+        the section; files written before the option read back as trained.
     tilt : bool, default=True
         Divide out :math:`(k h / k_\mathrm{pivot})^{n_s - n_s^\mathrm{fid}}`, so that
         :math:`n_s` leaves the grid entirely.
@@ -1244,14 +1283,21 @@ class FourierEmulator(SectionEmulator):
     version = 4
     #: files written before the option read back with the behaviour they were trained with
     exact_dark_energy = True
+    dilate_kmax = None
 
     def __init__(self, cosmo, space, k=None, z=None, of=('delta_m',), non_linear=False,
-                 analytic=True, tilt=True, dilate=False, exact_dark_energy=True, **options):
+                 analytic=True, tilt=True, dilate=False, dilate_kmax=None, exact_dark_energy=True,
+                 **options):
         self.analytic = bool(analytic)
         self.exact_dark_energy = bool(exact_dark_energy)
         self.tilt = bool(tilt) and not non_linear
         self.dilate = bool(dilate) and not non_linear
         self.k = np.asarray(k, dtype='f8') if k is not None else np.logspace(-4., 1., 512)
+        # only with the dilation, whose reads past the grid are its reason to exist
+        self.dilate_kmax = None if dilate_kmax is None or not self.dilate else float(dilate_kmax)
+        if self.dilate_kmax is not None and not self.dilate_kmax > self.k[-1]:
+            raise ValueError(f'dilate_kmax = {self.dilate_kmax} has to lie above the served grid, '
+                             f'which ends at k = {self.k[-1]}')
         self.z = np.asarray(z, dtype='f8') if z is not None else np.linspace(0., 4.**0.5, 12)**2
         # a bare name is one spectrum, not a sequence of one-letter ones
         self.of = (of,) if isinstance(of, str) else tuple(of)
@@ -1263,8 +1309,20 @@ class FourierEmulator(SectionEmulator):
         """``{output name: of}`` -- the canonical name each requested spectrum is stored under."""
         return {f'pk.{_of_name(of)}': of for of in self.of}
 
+    @property
+    def kstored(self):
+        """The k grid of everything before serving: what the engine is asked for, what is fitted,
+        what :meth:`predict` returns and what the dilation reads. ``k`` continued to
+        ``dilate_kmax`` (see there), ``k`` itself otherwise; its first ``k.size`` rows are ``k``."""
+        if self.dilate_kmax is None:
+            return self.k
+        step = np.log(self.k[-1] / self.k[-2])
+        n = int(np.ceil(np.log(self.dilate_kmax / self.k[-1]) / step - 1e-9))
+        return np.concatenate([self.k, self.k[-1] * np.exp(step * np.arange(1, n + 1))])
+
     def extract(self, cosmo):
         fourier = cosmo.get_fourier()
+        k = self.kstored
         values = {}
         for name, of in self.names.items():
             # passed only when asked for: `non_linear=False` is every engine's default, and the
@@ -1272,7 +1330,17 @@ class FourierEmulator(SectionEmulator):
             # rather than ignore it, so naming it made them unemulatable
             interpolator = fourier.pk_interpolator(of=of,
                                                    **({'non_linear': True} if self.non_linear else {}))
-            values[name] = np.asarray(interpolator(self.k, self.z), dtype='f8')
+            # The rows past `k` exist for the dilation to read, so they must be the engine's own:
+            # past its table a tabulated spectrum is the interpolator's log-log extrapolation. A
+            # spectrum built from a callable (eisenstein_hu) is exact at any k.
+            if k.size > self.k.size and not getattr(interpolator, 'is_from_callable', False):
+                computed = float(np.max(np.asarray(interpolator.k)))
+                if k[-1] > computed * (1. + 1e-9):
+                    raise ValueError(
+                        f'{name} is stored up to k = {k[-1]:.6g} h/Mpc (dilate_kmax = '
+                        f'{self.dilate_kmax}), but the engine computed it only up to k = '
+                        f'{computed:.6g}: raise its kmax_pk to at least {k[-1]:.6g}.')
+            values[name] = np.asarray(interpolator(k, self.z), dtype='f8')
         return values
 
     def select_params(self, names):
@@ -1320,7 +1388,7 @@ class FourierEmulator(SectionEmulator):
             # in the theta basis it is not among the training parameters at all.
             user = self.from_training(dict(params))
             n_s, h = (user.get(name, self.cosmo[name]) for name in ('n_s', 'h'))
-            tilt = (self.k * h / self.cosmo['k_pivot']) ** (n_s - self.cosmo['n_s'])
+            tilt = (self.kstored * h / self.cosmo['k_pivot']) ** (n_s - self.cosmo['n_s'])
             # pk arrays are (k, z); the tilt varies along the first axis. `jnp`, since at
             # prediction `h` and `n_s` are tracers and so is the tilt.
             factor = factor * jnp.asarray(tilt)[:, None]
@@ -1352,12 +1420,13 @@ class FourierEmulator(SectionEmulator):
             return {}
         user = self.from_training(dict(params))
         scale = user.get('h', self.cosmo['h']) / self.cosmo['h']
-        return {name: (self.k, scale) for name in self.names}
+        return {name: (self.kstored, scale) for name in self.names}
 
     def section_options(self):
         return {**super().section_options(), 'k': self.k, 'z': self.z, 'of': self.of,
                 'non_linear': self.non_linear, 'analytic': self.analytic, 'tilt': self.tilt,
-                'dilate': self.dilate, 'exact_dark_energy': self.exact_dark_energy}
+                'dilate': self.dilate, 'dilate_kmax': self.dilate_kmax,
+                'exact_dark_energy': self.exact_dark_energy}
 
     def section_class(self, source, prefix=''):
         from cosmoprimo.cosmology import BaseSection, DefaultBackground
@@ -1422,7 +1491,10 @@ class FourierEmulator(SectionEmulator):
                 # -inf in a posterior, so a sampler rejects it instead of being handed an
                 # extrapolation. Nothing is done about that here -- `Interpolator2D` keeps the nan
                 # out of its solve and puts it back on the way out, which is where that belongs.
-                pk = self._pk[f'{prefix}pk.{name}'] * self._rsigma8**2
+                # the served rows only: past `k` the spectrum is stored for the dilation to read
+                # (`dilate_kmax`), and served, those rows would themselves be read past the stored
+                # grid at s > 1 -- the tail the option exists to keep out of the spline
+                pk = self._pk[f'{prefix}pk.{name}'][:emulator.k.size] * self._rsigma8**2
                 if not emulator.analytic:
                     self._interpolator[key] = PowerSpectrumInterpolator2D(
                         emulator.k, emulator.z, pk, **kwargs)

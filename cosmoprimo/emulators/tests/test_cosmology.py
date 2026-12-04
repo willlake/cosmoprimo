@@ -1028,3 +1028,129 @@ def test_the_log_fit_survives_the_dilation_s_extrapolation():
     body = b > 0.
     body[:10] = body[-10:] = False     # k s runs 0.1 decades past the grid at h = 0.52: ~6 of 60 points per decade
     np.testing.assert_allclose(np.exp(a[body]), b[body], rtol=5e-2)
+
+
+# ── storing past the served grid for the dilation to read (dilate_kmax) ───────
+
+def _dilate_kmax_emulators(composite=False):
+    """One box twice, on a grid ending at 10 h/Mpc: served as stored (`short`), and stored to 20 h/Mpc (`stored`).
+    In a composite `h` stays on the grid, as in the DESI hybrid, whose background section needs it."""
+    from cosmoprimo.fiducial import DESI
+    k, z = np.geomspace(1e-4, 10., 300), np.array([0., 1.])
+    space = Space(bounds={'omega_cdm': (0.11, 0.13), 'h': (0.55, 0.98)})
+
+    def make(**options):
+        fourier = {'k': k, 'z': z, 'dilate': True, **options}
+        if composite:
+            return Emulator(DESI(engine='eisenstein_hu'), space, section={'fourier': fourier, 'background': {'z': z}})
+        return Emulator(DESI(engine='eisenstein_hu'), space, section='fourier', **fourier)
+
+    return k, z, make().train(budget=2), make(dilate_kmax=20.).train(budget=2)
+
+
+def _served(emulator, point, k, z):
+    return np.asarray(emulator.to_cosmology().clone(**point).get_fourier().pk_interpolator(of='delta_m')(k, z))
+
+
+def _top_shape_error(served, point, k, z):
+    """max |P_emu / P - 1| over k >= 1 against the engine itself, each z column first divided by its median over
+    [1e-3, 1]: Eisenstein-Hu's fitted growth is off the analytic one the emulator divides out by a k-independent
+    0.3-1.1%, which is not what is tested here."""
+    from cosmoprimo.fiducial import DESI
+    truth = np.asarray(DESI(engine='eisenstein_hu').clone(**point).get_fourier().pk_interpolator(of='delta_m')(k, z))
+    ratio = served / truth
+    ratio = ratio / np.median(ratio[(k >= 1e-3) & (k <= 1.)], axis=0)
+    return np.max(np.abs(ratio[k >= 1.] - 1.))
+
+
+def test_dilate_kmax_serves_k_and_reads_computed_rows_past_it(tmp_path):
+    """``dilate_kmax`` stores the spectra on ``k`` continued past its top and serves ``k`` alone. Without it the
+    dilation reads the top rows past the grid for h > h_fid, where the straight-line tail of `resample_dilated`
+    crosses zero (h ~ 0.89 here) and the log-log spline then serves nan at every k; with it every served row is read
+    off computed values up to s = dilate_kmax / k[-1]. Where the short grid reads no tail the two agree exactly, and
+    the option travels with the file; a file written before it reads back as trained."""
+    k, z, short, stored = _dilate_kmax_emulators()
+    assert stored.dilate_kmax == 20. and short.dilate_kmax is None and np.array_equal(short.kstored, k)
+    kstored = stored.kstored
+    # k continued at its own spacing, the served rows exactly as given
+    assert np.array_equal(kstored[:k.size], k) and kstored[-2] < 20. <= kstored[-1]
+    np.testing.assert_allclose(np.diff(np.log(kstored)), np.log(k[1] / k[0]), rtol=1e-9)
+    h_fid = stored.cosmo['h']
+    for h in (0.60, 0.80, 0.96):
+        point = {'omega_cdm': 0.12, 'h': h}
+        assert np.shape(stored.predict(**point)['pk.delta_m']) == (kstored.size, z.size)
+        a, b = _served(short, point, k, z), _served(stored, point, k, z)
+        assert np.all(np.isfinite(b)) and _top_shape_error(b, point, k, z) < 1e-3, h
+        if h > 0.9:     # s = 1.43, past the tail's zero crossing
+            assert not np.all(np.isfinite(a))
+            continue
+        # identical wherever the short grid reads no tail: the rows k s < 9, and every row below h_fid (`h` is exact
+        # here, so the nodes sit at the box centre, h > h_fid, and neither fit read a tail in training)
+        inner = k * h / h_fid < 9.
+        np.testing.assert_allclose(b[inner], a[inner], rtol=1e-12, atol=0.)
+        if h < h_fid:
+            np.testing.assert_allclose(b, a, rtol=1e-12, atol=0.)
+        else:
+            assert _top_shape_error(a, point, k, z) > 0.1, h     # the tail the short grid serves above 10 / s
+    again = read(stored.write(str(tmp_path / 'stored.h5')))
+    assert again.dilate_kmax == 20. and again.kstored.size == kstored.size
+    point = {'omega_cdm': 0.12, 'h': 0.96}
+    np.testing.assert_array_equal(np.asarray(again.predict(**point)['pk.delta_m']),
+                                  np.asarray(stored.predict(**point)['pk.delta_m']))
+    state = stored.__getstate__()
+    state['section_options'] = {key: value for key, value in state['section_options'].items() if key != 'dilate_kmax'}
+    old = type(stored).__new__(type(stored)); old.__setstate__(state)
+    assert old.dilate_kmax is None and np.array_equal(old.kstored, k)
+
+
+def test_dilate_kmax_in_a_composite_where_h_stays_on_the_grid(tmp_path):
+    """As in the DESI hybrid, whose background section keeps `h` on the grid: the nodes below h_fid then read the top
+    rows at k / s in training, so the short grid fits tail values there even for predictions that read none (0.8-3% at
+    k > 9 for h <= h_fid here), and the stored grid replaces them by computed ones."""
+    k, z, short, stored = _dilate_kmax_emulators(composite=True)
+    assert 'h' in stored.params and stored.sections['fourier'].dilate_kmax == 20.
+    for h in (0.56, stored.cosmo['h'], 0.86, 0.96):
+        point = {'omega_cdm': 0.12, 'h': h}
+        b = _served(stored, point, k, z)
+        assert np.all(np.isfinite(b)) and _top_shape_error(b, point, k, z) < 1e-3, h
+        a = _served(short, point, k, z)
+        if h > 0.9:
+            assert not np.all(np.isfinite(a))
+        else:
+            assert _top_shape_error(a, point, k, z) > 5e-3, h
+    again = read(stored.write(str(tmp_path / 'composite.h5')))
+    assert again.sections['fourier'].dilate_kmax == 20.
+    point = {'omega_cdm': 0.12, 'h': 0.96}
+    np.testing.assert_array_equal(_served(again, point, k, z), _served(stored, point, k, z))
+
+
+def test_dilate_kmax_refuses_rows_the_engine_did_not_compute():
+    """Past its own table a tabulated spectrum is the interpolator's log-log extrapolation, so an engine whose
+    kmax_pk stops below the stored grid is refused rather than fitted. A short grid asks for nothing past it, and the
+    option needs the dilation and a top above the served grid."""
+    from cosmoprimo.fiducial import DESI
+    from cosmoprimo.interpolator import PowerSpectrumInterpolator2D
+    k, z = np.geomspace(1e-4, 10., 300), np.array([0., 1.])
+
+    class Tabulated:
+        """What a Boltzmann code run to this kmax_pk hands over: a table, not a callable."""
+        def __init__(self, kmax):
+            self.kmax = kmax
+
+        def get_fourier(self):
+            return self
+
+        def pk_interpolator(self, of='delta_m', **kwargs):
+            kk = np.geomspace(1e-5, self.kmax, 400)
+            return PowerSpectrumInterpolator2D(kk, z, np.outer(1e4 * kk / (1. + (kk / 0.02)**3), np.ones(z.size)))
+
+    space = Space(bounds={'omega_cdm': (0.11, 0.13), 'h': (0.55, 0.98)})
+    make = lambda **options: Emulator(DESI(engine='eisenstein_hu'), space, section='fourier', k=k, z=z, **options)
+    stored = make(dilate=True, dilate_kmax=20.)
+    with pytest.raises(ValueError, match='kmax_pk'):
+        stored.extract(Tabulated(kmax=10.))
+    assert stored.extract(Tabulated(kmax=25.))['pk.delta_m'].shape == (stored.kstored.size, z.size)
+    assert make(dilate=True).extract(Tabulated(kmax=10.))['pk.delta_m'].shape == (k.size, z.size)
+    with pytest.raises(ValueError, match='above the served grid'):
+        make(dilate=True, dilate_kmax=5.)
+    assert make(dilate_kmax=20.).dilate_kmax is None      # ignored without the dilation
