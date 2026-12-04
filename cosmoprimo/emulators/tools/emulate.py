@@ -339,13 +339,85 @@ class Emulator(object):
         # engine that wants the samples themselves, so it asks for them by name.
         if cls.wants_samples and 'samples' not in options and subspace.samples is not None:
             options = {**options, 'samples': subspace.samples}
-        return cls(**subspace.geometry(), budget=budget, **options)
+        geometry = subspace.geometry()
+        swap = options.pop('transform', None)
+        if swap:
+            geometry = self._swap_transforms(geometry, swap)
+        return cls(**geometry, budget=budget, **options)
+
+    @staticmethod
+    def _swap_transforms(geometry, swap):
+        """*geometry* (:meth:`~.space.Space.geometry`) with the expansion variable of some parameters changed.
+
+        For an output fitted in another variable than the one the space lays its nodes out in:
+        ``train(per_output={'harmonic': {'transform': {'c_M': None}}})``. *swap* maps a parameter to a
+        transform -- a key of :data:`~.utils.TRANSFORMS`, a ``(forward, inverse)`` pair, or ``None`` for
+        the parameter itself -- and that parameter's limits and bounds, which are in the expansion
+        variable, are taken back through the old inverse and forward through the new map. A parameter
+        the output is not expanded in is skipped. The nodes do not move: the engine that draws them is
+        built without the swap.
+
+        Why an output would want this: the right variable is a property of the response, not of the
+        parameter. With a scale that moves as :math:`|c_M|^{-1/2}`, a linear spectrum is smooth in
+        :math:`-\\sqrt{-c_M}`; the :math:`C_\\ell` of the same cosmology respond smoothly to
+        :math:`c_M` itself, and a term linear in it is quadratic in the square root, so one section of a
+        composite is better off in one and another in the other (measured 2026-12-02: three times in the
+        cosmic-variance :math:`\\chi^2` of the :math:`C_\\ell` fit at the :math:`c_M` wall).
+
+        A whitened space is refused: its mean and covariance are in the old variables, and re-expressing
+        a single axis of a rotated box is not a relabelling.
+        """
+        from .utils import TRANSFORMS
+
+        def pair(spec):
+            if spec is None:
+                return None, None
+            return TRANSFORMS[spec] if isinstance(spec, str) else tuple(spec)
+
+        geometry = {key: (dict(value) if isinstance(value, dict) else value) for key, value in geometry.items()}
+        for name, spec in dict(swap).items():
+            if name not in geometry['params']:
+                continue
+            if geometry.get('covariance') is not None:
+                raise ValueError(f'cannot change the expansion variable of {name!r} for one output: the space is '
+                                 f'whitened, and its mean and covariance are in the variables it was built in')
+            _, old_inverse = pair(geometry['transform'].get(name))
+            new_forward, _ = pair(spec)
+            for key in ('limits', 'bounds'):
+                if name in (geometry.get(key) or {}):
+                    values = [float(value) for value in geometry[key][name]]
+                    if old_inverse is not None:
+                        values = [float(old_inverse(value)) for value in values]
+                    if new_forward is not None:
+                        values = [float(new_forward(value)) for value in values]
+                    geometry[key][name] = (min(values), max(values))
+            geometry['transform'][name] = spec
+        return geometry
 
     def train(self, engine=None, budget=None, checkpoint=None, chunk=None, batch_size=None,
               mpicomm=None, per_output=None, max_non_finite=0.05, method='auto',
               basis_budget=None, drop_non_finite=None, rows_per_rank=None,
-              outlier_factor=None, outlier_factor_low=None, **kwargs):
+              outlier_factor=None, outlier_factor_low=None, fit=True, given_nodes=None, **kwargs):
         """Evaluate the calculator on the node set and fit.
+
+        ``given_nodes`` (``(n, len(node_params))``, physical, in the order of :attr:`node_params`)
+        replaces the engine's own node set: the points to evaluate and fit are these. For a
+        regression engine only, which fits whatever points it is handed. The use is a fit of points
+        that already exist -- another design's, or several designs' together -- in THIS emulator's
+        variables: merge their checkpoints into this one's and nothing is evaluated again. A change
+        of expansion variable otherwise means a new node set, since the engine lays its own out in
+        the box of the variables it fits in; and where the nodes sit is the weight each region
+        gets in a least-squares fit, so two layouts of one box are better used together than
+        either alone (measured 2026-12-02 on a six-parameter linear spectrum).
+
+        ``fit=False`` stops once every node is evaluated and checkpointed, and leaves the emulator
+        untrained. For a large node set under MPI: the fit needs the whole training set on one
+        process, and :meth:`~.training.TrainingSet.outputs` hands a copy of it to every rank, each
+        of which then repeats every fit -- 12 GB per rank at 6000 nodes of a six-parameter linear
+        spectrum, 10 GB before any fit at 12 500 nodes of the CMB spectra, where a single output
+        also nears the 2 GB cap of one broadcast. So evaluate on many ranks with ``fit=False``,
+        then call :meth:`train` again on one process with the same ``checkpoint``: nothing is
+        re-evaluated, and only the fit runs.
 
         Resumable and chunked: pass ``checkpoint`` and ``chunk='30min'`` for anything expensive,
         then rerun until it reports complete. A kill then costs one node, not the training.
@@ -393,6 +465,15 @@ class Emulator(object):
         # otherwise repeat -- and a set every rank must agree on exactly is safer sent than
         # recomputed.
         def draw():
+            if given_nodes is not None:
+                given = np.atleast_2d(np.asarray(given_nodes, dtype='f8'))
+                if given.shape[1] != len(self.node_params):
+                    raise ValueError(f'given_nodes has {given.shape[1]} columns for the {len(self.node_params)} '
+                                     f'node parameters {list(self.node_params)}')
+                if getattr(built, 'requires_all_nodes', False):
+                    raise ValueError('given_nodes needs a regression engine: an interpolating one is '
+                                     'defined on its own node set and no other')
+                return given
             return np.atleast_2d(np.asarray(built.nodes(), dtype='f8'))
 
         if mpicomm is not None and mpicomm.size > 1:
@@ -435,6 +516,10 @@ class Emulator(object):
         if not training.run():
             raise RuntimeError(f'training incomplete ({training.done}/{len(nodes)}); rerun to '
                                f'continue -- the checkpoint holds what is done')
+        if not fit:
+            self.logger.info(f'all {len(nodes)} nodes evaluated; not fitted (fit=False): call train again '
+                             f'on one process with the same checkpoint')
+            return self
 
         # transform after collection, node by node: the checkpoint holds physical outputs, so
         # changing what is divided out costs a refit, not another run of the Boltzmann code

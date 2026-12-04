@@ -1265,3 +1265,72 @@ def test_each_section_may_be_fitted_in_its_own_parameters(tmp_path):
         np.testing.assert_array_equal(np.asarray(again.predict(**WIDE_POINT)[name]), np.asarray(value))
     state = own.__getstate__(); state.pop('section_params')
     assert type(own).section_params is False
+
+
+def test_nodes_can_be_evaluated_first_and_fitted_later(tmp_path):
+    """``train(fit=False)`` evaluates and checkpoints every node and leaves the emulator untrained; a second ``train``
+    with the same checkpoint evaluates nothing and fits -- the same emulator as one call would give."""
+    from cosmoprimo.fiducial import DESI
+    k, z = np.geomspace(1e-3, 1., 40), np.array([0., 1.])
+    space = Space(bounds={'omega_cdm': (0.11, 0.13), 'omega_b': (0.021, 0.024)})
+    make = lambda: Emulator(DESI(engine='eisenstein_hu'), space, section='fourier', k=k, z=z, engine='polynomial', order=3)
+    checkpoint = str(tmp_path / 'nodes.npz')
+    first = make().train(checkpoint=checkpoint, fit=False)
+    assert not first.trained
+    calls, second = [], make()
+    target = second._evaluate_target
+    second._evaluate_target = lambda params: calls.append(1) or target(params)
+    second.train(checkpoint=checkpoint)
+    assert second.trained and not calls
+    point = {'omega_cdm': 0.123, 'omega_b': 0.0222}
+    np.testing.assert_array_equal(np.asarray(second.predict(**point)['pk.delta_m']), np.asarray(make().train().predict(**point)['pk.delta_m']))
+
+
+def test_given_nodes_replace_the_engines_own(tmp_path):
+    """``train(given_nodes=...)`` evaluates and fits the points it is handed. With their checkpoint, the nodes of
+    one design are fitted in another's expansion variable and nothing is evaluated again."""
+    from cosmoprimo.fiducial import DESI
+    k, z = np.geomspace(1e-3, 1., 40), np.array([0., 1.])
+    bounds = {'omega_cdm': (0.11, 0.13), 'omega_b': (0.021, 0.024)}
+    make = lambda space: Emulator(DESI(engine='eisenstein_hu'), space, section='fourier', k=k, z=z, engine='polynomial', order=3)
+    checkpoint = str(tmp_path / 'nodes.npz')
+    first = make(Space(bounds=bounds)).train(checkpoint=checkpoint)
+    stored = np.load(checkpoint, allow_pickle=True)['nodes']
+    second = make(Space(bounds=bounds, transforms={'omega_cdm': 'log'}))
+    assert list(second.node_params) == list(first.node_params)
+    calls, target = [], second._evaluate_target
+    second._evaluate_target = lambda params: calls.append(1) or target(params)
+    second.train(checkpoint=checkpoint, given_nodes=stored)
+    assert second.trained and not calls
+    point = {'omega_cdm': 0.123, 'omega_b': 0.0222}
+    a, b = (np.asarray(emulator.predict(**point)['pk.delta_m']) for emulator in (first, second))
+    assert not np.array_equal(a, b)                      # another variable, another fit ...
+    np.testing.assert_allclose(a, b, rtol=1e-4)          # ... of the same function
+    with pytest.raises(ValueError):
+        make(Space(bounds=bounds)).train(given_nodes=stored[:, :1])
+
+
+def test_one_output_may_be_fitted_in_its_own_expansion_variable():
+    """``per_output={name: {'transform': {...}}}`` changes the expansion variable of that output's fit and of no
+    other; the nodes stay where the space laid them out, and the limits follow the variable."""
+    from cosmoprimo.fiducial import DESI
+    k, z = np.geomspace(1e-3, 1., 40), np.array([0., 1.])
+    bounds = {'omega_cdm': (0.11, 0.13), 'omega_b': (0.021, 0.024)}
+    space = Space(bounds=bounds, transforms={'omega_cdm': 'log'})
+    make = lambda: Emulator(DESI(engine='eisenstein_hu'), space, section='fourier', k=k, z=z, engine='polynomial', order=3)
+    plain = make().train()
+    names = sorted(plain._engines)
+    target = names[0]
+    swapped = make().train(per_output={target: {'transform': {'omega_cdm': None}}})
+    engine = swapped._engines[target][0]
+    assert engine.transforms['omega_cdm'] is None and plain._engines[target][0].transforms['omega_cdm'] == 'log'
+    np.testing.assert_allclose(engine.limits['omega_cdm'], bounds['omega_cdm'])
+    np.testing.assert_allclose(plain._engines[target][0].limits['omega_cdm'], np.log(bounds['omega_cdm']))
+    for other in names[1:]:
+        assert swapped._engines[other][0].transforms['omega_cdm'] == 'log'
+    point = {'omega_cdm': 0.123, 'omega_b': 0.0222}
+    a, b = plain.predict(**point), swapped.predict(**point)
+    assert not np.array_equal(np.asarray(a[target]), np.asarray(b[target]))
+    np.testing.assert_allclose(np.asarray(a[target]), np.asarray(b[target]), rtol=1e-4)
+    for other in names[1:]:
+        np.testing.assert_array_equal(np.asarray(a[other]), np.asarray(b[other]))
