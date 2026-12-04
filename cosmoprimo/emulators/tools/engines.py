@@ -56,7 +56,7 @@ def engine_from_state(state):
     emulator in a fresh process imports none of them, so the ones that live elsewhere are pulled
     in here rather than being reported as unknown.
     """
-    from . import mlp, polynomial, taylor    # noqa: F401 -- registers the engines living elsewhere
+    from . import mlp, piecewise, polynomial, taylor    # noqa: F401 -- registers the engines living elsewhere
 
     name = state.get('name', 'chebyshev')
     if name not in ENGINES:

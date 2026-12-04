@@ -1334,3 +1334,43 @@ def test_one_output_may_be_fitted_in_its_own_expansion_variable():
     np.testing.assert_allclose(np.asarray(a[target]), np.asarray(b[target]), rtol=1e-4)
     for other in names[1:]:
         np.testing.assert_array_equal(np.asarray(a[other]), np.asarray(b[other]))
+
+
+def test_one_output_may_be_fitted_in_pieces_in_its_own_variable(tmp_path):
+    """``per_output={name: {'transform': ..., 'pieces': ...}}``: that output alone is fitted in pieces along one
+    parameter (:mod:`cosmoprimo.emulators.tools.piecewise`), in its own expansion variable and at its own degrees,
+    from the nodes of the whole design; every other output keeps its one fit. The seam is the parameter's physical
+    value, and a written emulator reads back as the same predictor. (The production use, 2026-12-03: the TT, TE and
+    EE of a CMB file in two pieces along c_M, their variable c_M itself, the lensing spectrum in one piece.)"""
+    from cosmoprimo.fiducial import DESI
+    from cosmoprimo.emulators.tools.piecewise import PiecewisePolynomialEngine
+    from cosmoprimo.emulators.tools.polynomial import PolynomialEngine
+    k, z = np.geomspace(1e-3, 1., 40), np.array([0., 1.])
+    bounds = {'omega_cdm': (0.11, 0.13), 'omega_b': (0.021, 0.024)}
+    space = Space(bounds=bounds, transforms={'omega_cdm': 'log'})
+    make = lambda: Emulator(DESI(engine='eisenstein_hu'), space, section='fourier', k=k, z=z, engine='polynomial', order=4)
+    plain = make().train()
+    names = sorted(plain._engines)
+    target = names[0]
+    pieces = {'param': 'omega_cdm', 'seams': [0.122], 'overlap': 0.001, 'orders': [3, 3]}
+    split = make().train(per_output={target: {'transform': {'omega_cdm': None}, 'pieces': pieces}})
+    engine = split._engines[target][0]
+    assert isinstance(engine, PiecewisePolynomialEngine) and len(engine._pieces) == 2
+    assert engine.transforms['omega_cdm'] is None
+    low, high = engine._pieces
+    np.testing.assert_allclose(low.limits['omega_cdm'], (0.11, 0.123))        # each piece's box runs past the seam by the overlap
+    np.testing.assert_allclose(high.limits['omega_cdm'], (0.121, 0.13))
+    assert all(int(np.asarray(piece.powers).sum(axis=1).max()) == 3 for piece in engine._pieces)
+    for other in names[1:]:
+        assert type(split._engines[other][0]) is PolynomialEngine and split._engines[other][0].transforms['omega_cdm'] == 'log'
+    loaded = read(split.write(str(tmp_path / 'pieces.h5')))
+    assert isinstance(loaded._engines[target][0], PiecewisePolynomialEngine)
+    for omega_cdm in (0.113, 0.1219, 0.1221, 0.128):                           # both pieces, and each side of the seam
+        point = {'omega_cdm': omega_cdm, 'omega_b': 0.0222}
+        a, b, c = plain.predict(**point), split.predict(**point), loaded.predict(**point)
+        assert not np.array_equal(np.asarray(a[target]), np.asarray(b[target]))
+        np.testing.assert_allclose(np.asarray(a[target]), np.asarray(b[target]), rtol=2e-4)
+        np.testing.assert_allclose(np.asarray(c[target]), np.asarray(b[target]), rtol=1e-12)
+        for other in names[1:]:
+            np.testing.assert_array_equal(np.asarray(a[other]), np.asarray(b[other]))
+

@@ -333,6 +333,15 @@ class Emulator(object):
         # the box, whitening included, comes from the space itself (see :meth:`Space.geometry`):
         # what stays here is only what the space has no say in -- which engine, and how big.
         cls = classes[self.engine_name]
+        # `pieces` makes the polynomial engine its piecewise form (:mod:`.piecewise`). An option and not an engine
+        # name, so that whatever asks "is this the polynomial engine" keeps getting yes; the saved engine carries
+        # its own name ('piecewise') and is rebuilt as what it is.
+        pieces = options.pop('pieces', None)
+        if pieces:
+            if cls is not PolynomialEngine:
+                raise ValueError(f"`pieces` is an option of the 'polynomial' engine; got engine {self.engine_name!r}")
+            from .piecewise import PiecewisePolynomialEngine
+            cls, options = PiecewisePolynomialEngine, {**options, 'pieces': pieces}
         # The chain, for an engine that places its nodes rather than deriving them from the box.
         # Not part of `geometry()`, which describes the region and deliberately hands over plain
         # arrays -- mean, rotation, scale -- and not the samples behind them; this is the one
