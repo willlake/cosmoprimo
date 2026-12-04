@@ -530,9 +530,13 @@ def switch_numpy(index, branches, *operands):
 
 
 def switch(index, branches, *operands):
-    if use_jax(index):
+    if use_jax(index, tracer_only=True):
         return jax.lax.switch(index, branches, *operands)
-    return switch_numpy(index, branches, *operands)
+    # A concrete index, a jax array or not: the branch is known, so call it. ``jax.lax.switch`` on
+    # a concrete jax index compiles its branches at every eager call -- 56 ms per call measured on
+    # the curvature switch of the distance functions (2026-12-02), three of them per node and half
+    # the cost of an emulator's per-node transform. Clipped as ``jax.lax.switch`` clips.
+    return branches[min(max(int(index), 0), len(branches) - 1)](*operands)
 
 
 def select_numpy(pred, on_true, on_false):
