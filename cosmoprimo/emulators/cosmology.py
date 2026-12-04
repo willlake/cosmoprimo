@@ -603,6 +603,17 @@ class SectionEmulator(_Emulator):
         """
         return {}
 
+    def correlations(self):
+        r"""``{output name: (a, b)}``: outputs fitted as their ratio to the geometric mean of two
+        other outputs, :math:`X / \sqrt{A B}`, and multiplied back by the predicted :math:`A` and
+        :math:`B` at prediction.
+
+        Empty by default. It is the third thing a section can know about itself: a cross spectrum
+        is bounded by its two auto spectra, so the ratio is a correlation coefficient in
+        :math:`[-1, 1]` whatever the autos do. See :meth:`HarmonicEmulator.correlations`.
+        """
+        return {}
+
     def section_class(self, source, prefix=''):
         """A :class:`~cosmoprimo.cosmology.BaseSection` serving the predictions back.
 
@@ -668,6 +679,7 @@ class SectionEmulator(_Emulator):
 
     def transform(self, values, params):
         factors, dilations = self.scaling(params), self.dilation(params)
+        correlations = self.correlations()
         out = {}
         for name, value in values.items():
             # the factor first, at the point's own k grid, and the dilation second: the tilt is
@@ -675,7 +687,15 @@ class SectionEmulator(_Emulator):
             # it in reverse. Dividing the tilt here, where `k h` is the live one, is what leaves
             # the dilated spectrum's primordial factor h-free
             logged = self._logged(name)
-            if name in factors:
+            if name in correlations:
+                # over the geometric mean of its two partners, as the node computed them: every
+                # divisor of the three (amplitude, one exp(-tau) per screened leg) cancels in the
+                # ratio, so none is applied. Where the partners vanish identically (l = 0, 1) the
+                # cross does too, and the ratio is left at that 0 rather than made 0 / 0.
+                a, b = correlations[name]
+                norm = jnp.sqrt(values[a] * values[b])
+                value = value / jnp.where(norm > 0., norm, 1.)
+            elif name in factors:
                 value = value / factors[name]
             # the log between the factor and the dilation: a strictly positive residual (a spectrum
             # over its divisor) fitted in the log cannot be predicted negative, and the least
@@ -686,7 +706,7 @@ class SectionEmulator(_Emulator):
             # (2026-11-05), harmless to a fit in the value, nan to a log of it. log P is close to
             # linear in log k at both ends, so dilating the log extrapolates benignly.
             if logged:
-                value = jnp.log(value)
+                value = self._log(name, value)
             if name in dilations:
                 k, scale = dilations[name]
                 value = dilate(k, value, 1. / scale, axis=0)
@@ -699,21 +719,47 @@ class SectionEmulator(_Emulator):
         can answer for each of its sections, as :meth:`scaling` and :meth:`dilation` do."""
         return self.log
 
+    def _log_entries(self, name, value):
+        r"""Which entries of a logged output the log applies to: ``None`` for all of them (the
+        default), or a boolean array over the output's leading axis. The others are fitted and
+        returned as they are -- for entries that are identically zero and so have no log (the
+        :math:`\ell = 0, 1` of a :math:`C_\ell`, see :meth:`HarmonicEmulator._log_entries`)."""
+        return None
+
+    def _log(self, name, value, inverse=False):
+        """The log of a logged output, or with ``inverse`` its exponential, on the entries
+        :meth:`_log_entries` names."""
+        function = jnp.exp if inverse else jnp.log
+        entries = self._log_entries(name, value)
+        if entries is None:
+            return function(value)
+        # the argument is made harmless where the function is not applied, so that no nan is
+        # produced and then discarded: under a trace a discarded nan still poisons a gradient
+        return jnp.where(entries, function(jnp.where(entries, value, 0. if inverse else 1.)), value)
+
     def inverse_transform(self, values, params):
         factors, dilations = self.scaling(params), self.dilation(params)
+        correlations = self.correlations()
         out = {}
         for name, value in values.items():
+            if name in correlations:
+                continue      # after its partners, below
             logged = self._logged(name)
             if name in dilations:
                 k, scale = dilations[name]
                 value = value + 3. * jnp.log(scale) if logged else scale**3 * value
                 value = dilate(k, value, scale, axis=0)
             if logged:
-                value = jnp.exp(value)
+                value = self._log(name, value, inverse=True)
             if name in factors:
                 value = value * factors[name]
             out[name] = value
-        return out
+        for name, (a, b) in correlations.items():
+            if name in values:
+                # times the geometric mean of the partners as PREDICTED, in their own units again
+                out[name] = values[name] * jnp.sqrt(out[a] * out[b])
+        # in the order they came, which is the order the composite and the file hold them in
+        return {name: out[name] for name in values}
 
     @property
     def sections(self):
@@ -850,17 +896,61 @@ class HarmonicEmulator(SectionEmulator):
         are named ``'<of>.<spectrum>'``, e.g. ``'lensed_cl.tt'``.
     ellmax : int, default=None
         Truncate at this multipole; the fiducial's own ``ellmax_cl`` by default.
+    correlation : bool, default=False
+        Fit each cross spectrum as a correlation coefficient: ``te`` over :math:`\sqrt{C^{TT}
+        C^{EE}}`, ``tp`` over :math:`\sqrt{C^{TT} C^{\phi\phi}}`, ``ep`` over :math:`\sqrt{C^{EE}
+        C^{\phi\phi}}`, with the temperature and polarisation taken from the lensed spectra where
+        they are emulated (the unlensed ones otherwise; a cross whose partners are not emulated
+        is fitted as before). At prediction it is multiplied back by the predicted autos.
+
+        For a wide box. A cross spectrum changes sign, so it cannot be fitted in the log, while
+        its size follows the autos', which over a wide box span decades: on an EFT-of-dark-energy
+        w0waCDM box (DESI-DR2-MG Production, 2026-12-02; omega_cdm 0.08-0.18, n_s 0.7-1.3, logA
+        2.0-3.7) TT and EE at fixed multipole varied by factors 7 to 1600 between corners, and a
+        fit of TE in the value then carries, where TE is small, the absolute error of where it is
+        large. The correlation coefficient stayed within [-0.69, 0.89] over the same corners.
+
+        With ``log=True`` as well, the autos are fitted in the log and the crosses, as
+        correlation coefficients, in the value: the combination that option is for. ``log=True``
+        alone still logs every spectrum, crosses included, and so only suits a section without
+        them. Either way the log leaves :math:`\ell = 0, 1` alone, where a spectrum is
+        identically zero. Saved with the section; files written before the option read back as
+        trained.
+    log : bool, tuple, default=False
+        As for every section, or the auto spectra to fit in the log, by name: ``('tt', 'ee',
+        'pp')`` leaves ``bb`` in the value. A logged spectrum has to be positive at every node
+        and every :math:`\ell \geq 2`, or the node is non-finite and dropped for every output.
+        The lensed ``bb`` is the one to watch: at low :math:`\ell` it is 1e-6 of ``ee`` and a
+        Boltzmann code's lensing can return it negative there (CLASS at its default precision,
+        :math:`\ell \simeq 20`, on 9 of 40 nodes of a small box; not at the precision of a CMB
+        analysis, 0 of 116 points).
     """
     section = 'harmonic'
+    #: files written before the option read back with the behaviour they were trained with
+    correlation = False
 
-    def __init__(self, cosmo, space, of=('lensed_cl',), ellmax=None, **options):
+    #: the two auto spectra each cross spectrum is bounded by
+    _PARTNERS = {'te': ('tt', 'ee'), 'tp': ('tt', 'pp'), 'ep': ('ee', 'pp')}
+
+    def __init__(self, cosmo, space, of=('lensed_cl',), ellmax=None, correlation=False, log=False,
+                 **options):
         self.of = (of,) if isinstance(of, str) else tuple(of)
         unknown = [name for name in self.of if name not in _SPECTRA]
         if unknown:
             raise ValueError(f'unknown harmonic spectra {unknown}; available {sorted(_SPECTRA)}')
         self.ellmax = ellmax
+        self.correlation = bool(correlation)
         self.ell = None                 # captured at the first evaluation, with the arrays
         super().__init__(cosmo, space, **options)
+        # after the base class, which holds `log` as a bool: here it may also name the spectra
+        if isinstance(log, (bool, np.bool_)) or log is None:
+            self.log = bool(log)
+        else:
+            self.log = (str(log),) if isinstance(log, str) else tuple(str(name) for name in log)
+            unknown = [name for name in self.log if len(name) != 2 or name[0] != name[1]]
+            if unknown:
+                raise ValueError(f'log names {unknown}, which are not auto spectra (tt, ee, bb, pp): '
+                                 f'a cross spectrum changes sign and has no log')
 
     @property
     def lensed(self):
@@ -901,9 +991,39 @@ class HarmonicEmulator(SectionEmulator):
         return harmonic_scaling([f'{name}.{spectrum}' for name in self.of for spectrum in _SPECTRA[name]],
                                 self.amplitude(params), params.get('tau_reio', None))
 
+    def correlations(self):
+        if not self.correlation:
+            return {}
+        held = {f'{name}.{spectrum}' for name in self.of for spectrum in _SPECTRA[name]}
+        # where a leg's auto spectrum is read: the same table for te; for the lensing-potential
+        # crosses the potential's own pp, and tt / ee from the lensed table, else the unlensed
+        primary = next((name for name in ('lensed_cl', 'unlensed_cl') if name in self.of), None)
+        out = {}
+        for name in self.of:
+            for spectrum in _SPECTRA[name]:
+                if spectrum not in self._PARTNERS:
+                    continue
+                partners = tuple(f'{name}.{leg}' if f'{name}.{leg}' in held else f'{primary}.{leg}'
+                                 for leg in self._PARTNERS[spectrum])
+                if all(partner in held for partner in partners):
+                    out[f'{name}.{spectrum}'] = partners
+        return out
+
+    def _logged(self, name):
+        if isinstance(self.log, (bool, np.bool_)):
+            # a correlation coefficient changes sign: in the value, whatever `log` says of the rest
+            return bool(self.log) and name not in self.correlations()
+        # the spectra named (a tuple at construction; whatever sequence a file hands back)
+        return name.rsplit('.', 1)[-1] in [str(spectrum) for spectrum in self.log]
+
+    def _log_entries(self, name, value):
+        # a spectrum starts at l = 0 and is contiguous (see `section_class`), and l = 0, 1 are
+        # identically zero: nothing to take the log of, and nothing to fit
+        return np.arange(np.shape(value)[0]) >= 2
+
     def section_options(self):
         return {**super().section_options(), 'of': self.of, 'ellmax': self.ellmax,
-                'ell': self.ell}
+                'ell': self.ell, 'correlation': self.correlation}
 
     def section_class(self, source, prefix=''):
         from cosmoprimo.cosmology import BaseSection
@@ -1716,8 +1836,28 @@ class CosmologyEmulator(_Emulator):
     ``scaling`` is applied to its own outputs. A parameter leaves the grid only if every section
     handles it exactly -- one section that needs it expanded settles it for all of them, since
     they share the node set.
+
+    Parameters
+    ----------
+    section_params : bool, default=False
+        Fit each section in the parameters it expands itself (its own
+        :meth:`~SectionEmulator.select_params`), rather than in the union over the sections. The
+        node set is still shared and still varies every parameter of the union.
+
+        By default a section sharing the composite's basis is fitted in all of the composite's
+        parameters, so a lensed harmonic section, which expands everything, puts the amplitude,
+        the tilt and the optical depth into the polynomial of a linear spectrum that divides the
+        first two out exactly and does not see the third: nine variables where six act, and a
+        degree the nine-variable basis can afford rather than the one the spectrum wants. With
+        this on, the spectrum is fitted in its own variables, and a ``per_output`` order for that
+        section (see :meth:`~.tools.emulate.Emulator.train`) may then exceed the node set's:
+        the fit only needs more nodes than it has terms. A parameter a section drops is still
+        varied across the nodes; what it does to that section's outputs, if anything, is left in
+        the residual. Saved with the emulator; files written before the option read back as trained.
     """
     section = None
+    #: files written before the option read back with the behaviour they were trained with
+    section_params = False
     #: 2: a composite may hold a fourier section, whose divisor changed convention.
     #: 3: the sections are handed the cosmology's own names, so the analytic divisor is built at
     #: the node rather than at the fiducial value of whatever a basis had replaced. A file written
@@ -1725,8 +1865,9 @@ class CosmologyEmulator(_Emulator):
     #: the right one back: the two do not compose.
     version = 3
 
-    def __init__(self, cosmo, space, sections, basis=None, **options):
+    def __init__(self, cosmo, space, sections, basis=None, section_params=False, **options):
         self.cosmo = cosmo
+        self.section_params = bool(section_params)
         # `basis` may be one basis for everything, or a dict keyed by section name for a section
         # that wants its own. The entry under `None` is where the nodes are laid out -- one node
         # set is shared whatever the sections are fitted in -- and defaults to the space's own
@@ -1782,8 +1923,16 @@ class CosmologyEmulator(_Emulator):
         need not put either on the other's grid.
         """
         section = self.sections.get(name.split('.', 1)[0], None)
-        if section is None or section.basis == self.basis:
+        if section is None:
             return None
+        if section.basis == self.basis:
+            if not self.section_params:
+                return None
+            # the composite's own coordinates, restricted to what this section expands
+            # (`section_params`): the same space and the identity map, so nothing is re-derived
+            own = set(section.select_params(list(self.training.params)))
+            params = [param for param in self.params if param in own]
+            return None if params == list(self.params) else (self.training, params, dict)
         space = section.training_space()
 
         def to_training(params):
@@ -1836,11 +1985,31 @@ class CosmologyEmulator(_Emulator):
     transform = SectionEmulator.transform
     inverse_transform = SectionEmulator.inverse_transform
 
+    def _section_of(self, name):
+        """``(section, name within it)`` for composite output *name*; ``(None, name)`` if the
+        prefix is no section's."""
+        prefix, _, key = name.partition('.')
+        return self.sections.get(prefix, None), key
+
     def _logged(self, name):
-        # the section behind the output answers (its `log`); a section from a file written
-        # before the option has the class default, False
-        section = self.sections.get(name.split('.', 1)[0], None)
-        return bool(getattr(section, 'log', False))
+        # the section behind the output answers, per output (a harmonic section logs its auto
+        # spectra and not its correlation coefficients); a section from a file written before
+        # the option has the class default, False
+        section, key = self._section_of(name)
+        return False if section is None else bool(section._logged(key))
+
+    def _log_entries(self, name, value):
+        section, key = self._section_of(name)
+        return None if section is None else section._log_entries(key, value)
+
+    _log = SectionEmulator._log
+
+    def correlations(self):
+        out = {}
+        for name, section in self.sections.items():
+            out.update({f'{name}.{key}': tuple(f'{name}.{partner}' for partner in partners)
+                        for key, partners in section.correlations().items()})
+        return out
 
     def to_cosmology(self):
         if not self.trained:
@@ -1854,12 +2023,15 @@ class CosmologyEmulator(_Emulator):
         state['sections'] = {name: section.section_options()
                              for name, section in self.sections.items()}
         state['basis'] = self.basis
+        state['section_params'] = self.section_params
         return state
 
     def __setstate__(self, state):
         super().__setstate__(state)
         self.cosmo = _cosmology_from_state(state['cosmo'])
         self.basis = state['basis']
+        # absent from a file written before the option: the class default
+        self.section_params = bool(state.get('section_params', False))
         self.sections = {}
         self._analytic_cache = {}
         for name, options in state['sections'].items():

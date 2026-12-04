@@ -1154,3 +1154,114 @@ def test_dilate_kmax_refuses_rows_the_engine_did_not_compute():
     with pytest.raises(ValueError, match='above the served grid'):
         make(dilate=True, dilate_kmax=5.)
     assert make(dilate_kmax=20.).dilate_kmax is None      # ignored without the dilation
+
+
+# ── a wide harmonic box: correlation coefficients, the log, per-section parameters ─────────────
+
+WIDE = {'omega_cdm': (0.10, 0.14), 'logA': (2.6, 3.4), 'tau_reio': (0.03, 0.10)}
+WIDE_POINT = {'omega_cdm': 0.123, 'logA': 3.11, 'tau_reio': 0.061}
+
+
+def _class_fiducial():
+    return Cosmology(engine='class', lensing=True, ellmax_cl=200)
+
+
+@pytest.fixture(scope='module')
+def wide_harmonic():
+    """One box, fitted twice over the same nodes: in the value, and with the autos in the log and the crosses as
+    correlation coefficients. CLASS, so that it runs where CAMB is not installed."""
+    make = lambda **options: Emulator(_class_fiducial(), Space(bounds=WIDE), section='harmonic',
+                                      of=('lensed_cl', 'lens_potential_cl'), engine='polynomial', order=3, **options)
+    # bb left in the value: at CLASS' default precision the lensed bb comes back negative around l = 20 at a fifth
+    # of these nodes, and a logged spectrum has to be positive
+    return make().train(), make(log=('tt', 'ee', 'pp'), correlation=True).train()
+
+
+def test_cross_spectra_are_fitted_as_correlation_coefficients(wide_harmonic, tmp_path):
+    """``correlation=True`` fits te, tp and ep over the geometric mean of their two autos (lensed tt / ee, the
+    potential's own pp) and ``log=True`` then logs the autos alone, from l = 2: the transform inverts exactly, zeros
+    at l = 0, 1 included; the fitted crosses are bounded; the prediction is finite, exactly zero at l < 2 and as
+    close to CLASS as the fit in the value; and the option travels with the file, absent from an older one."""
+    plain, wide = wide_harmonic
+    assert plain.correlations() == {} and not plain._logged('lensed_cl.tt')
+    assert wide.correlations() == {'lensed_cl.te': ('lensed_cl.tt', 'lensed_cl.ee'),
+                                   'lens_potential_cl.tp': ('lensed_cl.tt', 'lens_potential_cl.pp'),
+                                   'lens_potential_cl.ep': ('lensed_cl.ee', 'lens_potential_cl.pp')}
+    assert wide._logged('lensed_cl.tt') and wide._logged('lens_potential_cl.pp')
+    assert not wide._logged('lensed_cl.te') and not wide._logged('lensed_cl.bb')
+    # log=True with the correlations logs every auto spectrum, bb included, and no cross
+    every = Emulator(_class_fiducial(), Space(bounds=WIDE), section='harmonic', of=('lensed_cl',), log=True, correlation=True)
+    assert [name for name in ('tt', 'ee', 'bb', 'te') if every._logged(f'lensed_cl.{name}')] == ['tt', 'ee', 'bb']
+    with pytest.raises(ValueError, match='not auto spectra'):
+        Emulator(_class_fiducial(), Space(bounds=WIDE), section='harmonic', log=('tt', 'te'))
+    truth = _class_fiducial().clone(**WIDE_POINT).get_harmonic()
+    lensed, potential = truth.lensed_cl(), truth.lens_potential_cl()
+    values = {**{f'lensed_cl.{name}': np.asarray(lensed[name]) for name in ('tt', 'ee', 'bb', 'te')},
+              **{f'lens_potential_cl.{name}': np.asarray(potential[name]) for name in ('pp', 'tp', 'ep')}}
+    fitted = {name: np.asarray(value) for name, value in wide.transform(values, WIDE_POINT).items()}
+    for name in ('lensed_cl.te', 'lens_potential_cl.tp', 'lens_potential_cl.ep'):
+        assert np.all(np.abs(fitted[name]) < 1.) and np.all(fitted[name][:2] == 0.), name
+        assert fitted[name].min() < 0. < fitted[name].max() or name != 'lensed_cl.te'      # te changes sign
+    amplitude = 1e-10 * np.exp(WIDE_POINT['logA'])
+    np.testing.assert_allclose(fitted['lensed_cl.tt'][2:], np.log(values['lensed_cl.tt'][2:] / amplitude) + 2. * WIDE_POINT['tau_reio'], rtol=1e-12)
+    assert np.all(fitted['lensed_cl.tt'][:2] == 0.) and np.all(np.isfinite(fitted['lensed_cl.tt']))
+    back = wide.inverse_transform(fitted, WIDE_POINT)
+    assert list(back) == list(fitted)
+    for name, value in values.items():
+        np.testing.assert_allclose(np.asarray(back[name]), value, rtol=1e-11, atol=0.)
+
+    def errors(emulator):
+        predicted = {name: np.asarray(value) for name, value in emulator.predict(**WIDE_POINT).items()}
+        assert all(np.all(np.isfinite(value)) and np.all(value[:2] == 0.) for value in predicted.values())
+        out = {name: np.max(np.abs(predicted[name][2:] / values[name][2:] - 1.)) for name in values if name[-2] == name[-1]}
+        norm = np.sqrt(values['lensed_cl.tt'] * values['lensed_cl.ee'])[2:]
+        out['te'] = np.max(np.abs(predicted['lensed_cl.te'] - values['lensed_cl.te'])[2:] / norm)
+        return out
+    a, b = errors(plain), errors(wide)
+    # On a box this small the two fits are equally good, and that is the statement: the same emulator, as accurate
+    # (measured 2026-12-02: tt 3.0e-4, pp 2.0e-3, te 4.8e-3 / 4.6e-3, ee 6.2e-2 / 3.9e-2 at the reionisation bump,
+    # which a cubic in tau does not follow over [0.03, 0.10]; bb 6.3e-2 either way, CLASS' own noise at this precision)
+    assert b['lensed_cl.tt'] < 1e-3 and b['lens_potential_cl.pp'] < 5e-3 and b['te'] < 1e-2, b
+    assert all(b[name] < 1.5 * a[name] + 1e-4 for name in a), (a, b)
+    again = read(wide.write(str(tmp_path / 'wide.h5')))
+    assert again.correlation and again.correlations() == wide.correlations()
+    assert [again._logged(f'lensed_cl.{name}') for name in ('tt', 'ee', 'bb', 'te')] == [True, True, False, False]
+    for name, value in wide.predict(**WIDE_POINT).items():
+        np.testing.assert_array_equal(np.asarray(again.predict(**WIDE_POINT)[name]), np.asarray(value))
+    state = wide.__getstate__()
+    state['section_options'] = {key: value for key, value in state['section_options'].items() if key != 'correlation'}
+    old = type(wide).__new__(type(wide)); old.__setstate__(state)
+    assert old.correlation is False and old.correlations() == {}
+
+
+def test_a_cross_whose_partners_are_not_emulated_is_fitted_as_before():
+    """The lensing potential alone has no tt or ee to normalise tp and ep with: they stay in the value."""
+    emulator = Emulator(_class_fiducial(), Space(bounds=WIDE), section='harmonic', of=('lens_potential_cl',), correlation=True)
+    assert emulator.correlations() == {}
+
+
+def test_each_section_may_be_fitted_in_its_own_parameters(tmp_path):
+    """``section_params=True``: a section sharing the composite's basis is fitted in the parameters it expands itself.
+    The lensed harmonic section expands everything; the linear spectrum divides the amplitude out exactly, so it is
+    fitted without it, over the same nodes, and may then take a degree of its own. Off (the default), every output is
+    fitted in the union, as before. The option travels with the file."""
+    k, z = np.geomspace(1e-3, 1., 24), np.array([0., 1.])
+    sections = {'harmonic': {'of': ('lensed_cl',), 'log': ('tt', 'ee'), 'correlation': True}, 'fourier': {'k': k, 'z': z}}
+    make = lambda **options: Emulator(_class_fiducial(), Space(bounds=WIDE), section=sections, engine='polynomial', order=2, **options)
+    union, own = make().train(), make(section_params=True).train(per_output={'fourier': {'order': 3}})
+    assert union.params == own.params == ['omega_cdm', 'logA', 'tau_reio']
+    assert all(fit_params is None for _, _, fit_params in union._engines.values())
+    assert own._engines['harmonic.lensed_cl.tt'][2] is None
+    engine, _, fit_params = own._engines['fourier.pk.delta_m']
+    assert fit_params == ['omega_cdm', 'tau_reio'] and list(engine.params) == fit_params
+    assert max(engine.order.values()) == 3 and max(union._engines['fourier.pk.delta_m'][0].order.values()) == 2
+    truth = np.asarray(_class_fiducial().clone(**WIDE_POINT).get_fourier().pk_interpolator(of='delta_m')(k, z))
+    error = [np.max(np.abs(np.asarray(emulator.predict(**WIDE_POINT)['fourier.pk.delta_m']) / truth - 1.)) for emulator in (union, own)]
+    # the same nodes: a quadratic in three variables against a cubic in the two that act
+    assert error[0] < 1e-2 and error[1] < error[0], error
+    again = read(own.write(str(tmp_path / 'own.h5')))
+    assert again.section_params and again.sections['harmonic'].correlation
+    for name, value in own.predict(**WIDE_POINT).items():
+        np.testing.assert_array_equal(np.asarray(again.predict(**WIDE_POINT)[name]), np.asarray(value))
+    state = own.__getstate__(); state.pop('section_params')
+    assert type(own).section_params is False
