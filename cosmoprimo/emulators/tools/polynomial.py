@@ -46,6 +46,7 @@ What it does not do is guarantee anything at its nodes. An interpolant is exact 
 a real property to give up; take the grid whenever the grid fits.
 """
 
+import hashlib
 import logging
 
 import numpy as np
@@ -139,6 +140,35 @@ def fekete_selection(design, nsamples):
         chosen.extend(int(index) for index in picked)
         remaining = np.setdiff1d(remaining, picked)
     return np.array(chosen, dtype='i8')
+
+
+#: The factorisations of the last designs fitted in this process, newest last: ``(key, (left, singular, right))``.
+_FACTORISATIONS = []
+#: How many are kept. The outputs of one emulator share a few designs (one per set of parameters and order), fitted
+#: one after the other or in turn; each entry is about ``nsamples * nterms + nterms ** 2`` doubles.
+FACTORISATIONS_KEPT = 2
+
+
+def _factorise(design):
+    """Thin SVD of *design*, reused when the same matrix was factorised just before.
+
+    An emulator fits each of its outputs with an engine of its own, and those of one section are given the same
+    nodes, the same terms and the same weights: the same design matrix, factorised again for every output (18 times
+    for a hybrid, each the dominant cost of its fit: 350 s for 32 000 nodes and 8000 terms on 32 threads). The key
+    is a digest of the matrix itself, after the rows with non-finite outputs are dropped and the weights applied,
+    so two fits share a factorisation only when their matrices are equal to the last bit. Returns
+    ``(left, singular, right, reused)``.
+    """
+    design = np.ascontiguousarray(design)
+    key = (design.shape, hashlib.blake2b(design.data, digest_size=16).hexdigest())
+    for index, (stored, factors) in enumerate(_FACTORISATIONS):
+        if stored == key:
+            _FACTORISATIONS.append(_FACTORISATIONS.pop(index))
+            return factors + (True,)
+    factors = tuple(np.linalg.svd(design, full_matrices=False))
+    _FACTORISATIONS.append((key, factors))
+    del _FACTORISATIONS[:-FACTORISATIONS_KEPT]
+    return factors + (False,)
 
 
 class PolynomialEngine(LinearBasisEngine):
@@ -471,7 +501,7 @@ class PolynomialEngine(LinearBasisEngine):
 
         # SVD rather than `lstsq`: the rank is wanted as a diagnostic in its own right, and the
         # ridge is a filter on the singular values, which is where it belongs.
-        left, singular, right = np.linalg.svd(design, full_matrices=False)
+        left, singular, right, reused = _factorise(design)
         largest = float(singular.max()) if singular.size else 0.
         rank = int((singular > largest * max(nsamples, nterms) * np.finfo('f8').eps).sum())
         damping = self.ridge * largest ** 2
@@ -496,7 +526,8 @@ class PolynomialEngine(LinearBasisEngine):
             f'least-squares fit on {nsamples}'
             + (f' (+{self.ndropped} dropped)' if self.ndropped else '')
             + f' samples, {nterms} terms, condition number {condition:.1f}, '
-              f'relative rms residual {self.residual:.2e}')
+              f'relative rms residual {self.residual:.2e}'
+            + (' (factorisation of the previous fit reused)' if reused else ''))
         return self
 
     # ── state ─────────────────────────────────────────────────────────────────

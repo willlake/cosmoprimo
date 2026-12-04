@@ -425,3 +425,56 @@ def test_contracting_the_output_is_exact():
     matrix = np.random.default_rng(3).normal(size=(4, len(K)))
     before = matrix @ np.asarray(engine.predict(point))
     assert np.allclose(engine.contract(matrix).predict(point), before, rtol=1e-10)
+
+
+# ── the shared factorisation ──────────────────────────────────────────────────
+
+def test_outputs_of_one_design_share_a_factorisation(monkeypatch):
+    """An emulator fits each output with an engine of its own on the same nodes, so the SVD of the design -- the
+    cost of a fit -- was computed again for every output. It is computed once and reused, and only for a matrix
+    equal to the last bit: other nodes, a node dropped for a non-finite output, or weights are factorised afresh.
+    The coefficients are those of a fit that shares nothing."""
+    from cosmoprimo.emulators.tools import polynomial
+    calls = []
+    svd = np.linalg.svd
+
+    def counted(*args, **kwargs):
+        calls.append(args[0].shape)
+        return svd(*args, **kwargs)
+
+    def engine():
+        return PolynomialEngine(['amplitude', 'tilt'], {'amplitude': (1., 3.), 'tilt': (-1., 1.)},
+                                order=4, interaction='total', oversampling=3.)
+
+    def alone(nodes, outputs, **kwargs):
+        polynomial._FACTORISATIONS.clear()
+        return engine().fit(nodes, outputs, **kwargs).coefficients
+
+    nodes = engine().nodes()
+    first = np.array([target(dict(zip(['amplitude', 'tilt'], row)))['pk'] for row in nodes])
+    second = np.cos(first) + nodes[:, :1]
+    reference = alone(nodes, first), alone(nodes, second)
+
+    other = nodes[::-1] * np.array([1., 0.5])
+    holed = second.copy(); holed[3] = np.nan
+    weights = np.linspace(1., 2., len(nodes))
+    expected = {'other': alone(other, first), 'holed': alone(np.delete(nodes, 3, axis=0), np.delete(second, 3, axis=0)),
+                'weighted': alone(nodes, first, weights=weights)}
+
+    monkeypatch.setattr(polynomial.np.linalg, 'svd', counted)
+    polynomial._FACTORISATIONS.clear()
+    assert np.array_equal(engine().fit(nodes, first).coefficients, reference[0])
+    assert np.array_equal(engine().fit(nodes, second).coefficients, reference[1])
+    assert len(calls) == 1                                          # the second output reused the first's
+    # another design in between is factorised, not mistaken for the first, and does not evict it (two are kept)
+    assert np.array_equal(engine().fit(other, first).coefficients, expected['other'])
+    assert len(calls) == 2
+    assert np.array_equal(engine().fit(nodes, second).coefficients, reference[1])
+    assert np.array_equal(engine().fit(other, first).coefficients, expected['other'])
+    assert len(calls) == 2
+    # a row dropped for a non-finite output, or weights, make another matrix: factorised afresh, and right
+    assert np.array_equal(engine().fit(nodes, holed).coefficients, expected['holed'])
+    assert len(calls) == 3
+    assert np.array_equal(engine().fit(nodes, first, weights=weights).coefficients, expected['weighted'])
+    assert len(calls) == 4
+    assert len(polynomial._FACTORISATIONS) == polynomial.FACTORISATIONS_KEPT
