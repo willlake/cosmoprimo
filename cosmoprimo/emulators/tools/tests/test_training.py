@@ -51,14 +51,13 @@ def test_a_write_that_dies_leaves_the_previous_checkpoint(tmp_path, monkeypatch)
     checkpoint = str(tmp_path / 'nodes.npz')
     first = TrainingSet(target, NODES[:4], ['a', 'b'], checkpoint=checkpoint)
     assert first.run()
-    assert not list(tmp_path.glob('*.tmp.npz'))     # the temporary file is renamed, not left behind
+    assert not list(tmp_path.glob('*.partial'))     # the temporary file is renamed, not left behind
 
     savez = np.savez
 
-    def dying(fn, **arrays):
-        savez(fn, **arrays)
-        with open(fn, 'r+b') as file:                # what a kill leaves: part of the archive
-            file.truncate(100)
+    def dying(file, **arrays):                       # _save writes through an open file
+        savez(file, **arrays)
+        file.truncate(100)                           # what a kill leaves: part of the archive
         raise KeyboardInterrupt
 
     monkeypatch.setattr(np, 'savez', dying)

@@ -186,17 +186,20 @@ class TrainingSet(object):
         A run killed while writing (a time limit, an ``scancel``) then leaves the previous
         checkpoint rather than a truncated archive the next run cannot read -- which would lose
         every node, not the last round. The window is not small: the whole set is rewritten at
-        each save, seconds for a set of several GB, once per round.
+        each save, seconds for a set of several GB, once per round. Under MPI the other ranks may
+        also read the checkpoint in _load while rank 0 is writing it; a read of a half-written zip
+        raised BadZipFile on one rank, leaving the others blocked in the next collective until the
+        allocation ran out.
+
+        The archive is written through a file object, so it lands at ``self.checkpoint`` exactly
+        (numpy appends '.npz' to a bare name), which is the path _load reads.
         """
         if self.checkpoint:
-            # the name numpy itself would write to (it appends '.npz' when missing)
-            target = str(self.checkpoint)
-            if not target.endswith('.npz'):
-                target += '.npz'
-            tmp = target[:-len('.npz')] + '.tmp.npz'
-            np.savez(tmp, nodes=np.array(self.keys),
-                     **{name: np.array(value) for name, value in self.values.items()})
-            os.replace(tmp, target)
+            partial = f'{self.checkpoint}.partial'
+            with open(partial, 'wb') as file:
+                np.savez(file, nodes=np.array(self.keys),
+                         **{name: np.array(value) for name, value in self.values.items()})
+            os.replace(partial, self.checkpoint)
 
     @property
     def done(self):
@@ -265,7 +268,7 @@ class TrainingSet(object):
                 saved_at, saved_time = self.done, time.time()
                 self.logger.info(f'{self.done}/{len(self.nodes)} nodes')
 
-        if rank == 0:
+        if rank == 0 and index:  # nothing evaluated, nothing to write
             self._save()
         if self.mpicomm is not None and self.mpicomm.size > 1:
             # Every rank leaves together, once the final checkpoint is on disk. A rank that
