@@ -120,7 +120,7 @@ class PiecewisePolynomialEngine(PolynomialEngine):
         degree = {'order': dict(self.order), 'budget': self.budget} if order is None else {'order': int(order), 'budget': int(order)}
         return PolynomialEngine(self.params, limits, transform=dict(self.transforms), bounds=dict(self.bounds),
                                 nsigma=self.nsigma, interaction=self.interaction, basis=self.basis, ridge=self.ridge,
-                                **degree)
+                                anisotropy=None if self.anisotropy is None else dict(self.anisotropy), **degree)
 
     # ── fit ───────────────────────────────────────────────────────────────────
     def fit(self, inputs, outputs, weights=None):

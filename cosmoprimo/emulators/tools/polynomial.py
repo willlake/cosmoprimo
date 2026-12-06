@@ -193,6 +193,17 @@ class PolynomialEngine(LinearBasisEngine):
         ``omega_b``, ``h`` and ``n_s`` -- so dropping them is what costs. Reach for
         ``'hyperbolic'`` when total degree stops being payable, which at degree 3 is past roughly
         a dozen parameters (286 terms at 10, 816 at 15, against 76 and 151).
+    anisotropy : dict, default=None
+        ``{name: weight}`` (a ``'*'`` default allowed; 1 where not given through it): with
+        ``interaction='total'``, the degree of each parameter is charged at its weight against
+        ``budget``, ``sum(weight * degree) <= budget`` -- a weighted total degree, see
+        :func:`~.utils.multi_index_set`. A parameter the output depends on weakly, given weight 2
+        or 3, keeps its low powers and loses most of the mixed terms it would otherwise multiply,
+        which is where a total-degree set spends its terms in many dimensions; the terms saved
+        buy degree along the parameters that need it, on the same nodes. ``None`` (default) is the
+        plain total degree, and a fit made without it is unchanged. It names a fit, not a node
+        set: give it per output (``train(per_output={...: {'anisotropy': ..., 'budget': ...}})``)
+        on nodes laid out by the plain engine.
     basis : str, default='chebyshev'
         A key of :data:`~.utils.BASES`. ``'legendre'`` with ``measure='uniform'`` is the
         equivalent pairing; neither is more accurate than the other for a smooth target, and the
@@ -311,7 +322,7 @@ class PolynomialEngine(LinearBasisEngine):
     def __init__(self, params, limits, order=3, budget=None, interaction='total',
                  basis='chebyshev', oversampling=2., nsamples=None, ridge=0., measure=None,
                  selection='auto', candidates=None, valid=None, samples=None, seed=42,
-                 levels=None, **kwargs):
+                 levels=None, anisotropy=None, **kwargs):
         super().__init__(params, limits, **kwargs)
         self.order = {name: int(value) for name, value
                       in expand_dict(order, self.params, 'order').items()}
@@ -319,9 +330,16 @@ class PolynomialEngine(LinearBasisEngine):
             raise ValueError(f'order must be non-negative; got {self.order}')
         self.budget = None if budget is None else int(budget)
         self.interaction = str(interaction)
+        # The weights of a weighted total degree (see the docstring), 1 for a parameter not named
+        self.anisotropy = None
+        if anisotropy:
+            anisotropy = dict(anisotropy)
+            anisotropy.setdefault('*', 1.)
+            self.anisotropy = {name: float(value) for name, value
+                               in expand_dict(anisotropy, self.params, 'anisotropy').items()}
         # Built once here so a typo is a construction error rather than a surprise after the node
         # set has been generated, or -- worse -- after the calculator has been paid for.
-        multi_index_set([1] * len(self.params), interaction=self.interaction)
+        multi_index_set([1] * len(self.params), interaction=self.interaction, weights=self._index_weights())
         if basis not in BASES:
             raise ValueError(f'unknown basis {basis!r}; available {sorted(BASES)}')
         self.basis = basis
@@ -347,10 +365,20 @@ class PolynomialEngine(LinearBasisEngine):
         # so this residual is the only thing that says the basis was rich enough.
         self.ndropped, self.residual = 0, None
 
+    def _index_weights(self):
+        """The weights of :func:`~.utils.multi_index_set`, in :attr:`params` order; None for the plain rule."""
+        if getattr(self, 'anisotropy', None) is None:
+            return None
+        return [self.anisotropy[name] for name in self.params]
+
+    def _index_set(self):
+        """The multi-indices of the fit: from the declared knobs alone, no node values."""
+        return multi_index_set([self.order[name] for name in self.params], budget=self.budget,
+                               interaction=self.interaction, weights=self._index_weights())
+
     @property
     def nterms(self):
-        return len(multi_index_set([self.order[name] for name in self.params],
-                                   budget=self.budget, interaction=self.interaction))
+        return len(self._index_set())
 
     # ── nodes ─────────────────────────────────────────────────────────────────
     def _valid_mask(self, physical):
@@ -390,8 +418,7 @@ class PolynomialEngine(LinearBasisEngine):
         # *different* instances, `Emulator.train` making one engine for the node set and a fresh
         # one per output to fit it. `box` is (nparams, 2), in the coordinates the basis is
         # evaluated in.
-        powers = multi_index_set([self.order[name] for name in self.params],
-                                 budget=self.budget, interaction=self.interaction)
+        powers = self._index_set()
         box = np.array([self._domain(name) for name in self.params])
         nterms = len(powers)
         # A declared `nsamples` wins; otherwise `oversampling` sets it, never below one sample
@@ -473,8 +500,7 @@ class PolynomialEngine(LinearBasisEngine):
             outputs = outputs[:, None]
         if len(inputs) != len(outputs):
             raise ValueError(f'{len(inputs)} inputs against {len(outputs)} outputs')
-        powers = multi_index_set([self.order[name] for name in self.params],
-                                 budget=self.budget, interaction=self.interaction)
+        powers = self._index_set()
         box = np.array([self._domain(name) for name in self.params])
         nterms = len(powers)
 
@@ -533,6 +559,8 @@ class PolynomialEngine(LinearBasisEngine):
     # ── state ─────────────────────────────────────────────────────────────────
     def __getstate__(self):
         state = self._geometry_state()
+        if getattr(self, 'anisotropy', None) is not None:      # only when given: a state written without it is unchanged
+            state['anisotropy'] = dict(self.anisotropy)
         state.update({'order': dict(self.order), 'budget': self.budget,
                       'interaction': self.interaction, 'basis': self.basis,
                       'measure': self.measure, 'selection': self.selection,
@@ -550,6 +578,8 @@ class PolynomialEngine(LinearBasisEngine):
         new._set_geometry(state)
         new.order, new.budget = dict(state['order']), state['budget']
         new.interaction, new.basis = state['interaction'], state['basis']
+        anisotropy = state.get('anisotropy', None)
+        new.anisotropy = None if anisotropy is None else {name: float(value) for name, value in dict(anisotropy).items()}
         new.measure, new.oversampling = state['measure'], state['oversampling']
         new.selection = state['selection']
         new.nsamples, new.ridge = state['nsamples'], state['ridge']

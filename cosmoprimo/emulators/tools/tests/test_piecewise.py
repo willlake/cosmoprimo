@@ -276,3 +276,17 @@ def test_what_is_refused():
         engine(seams=[2.]).fit(samples(50), np.ones((50, 1)))
     with pytest.raises(ValueError, match='option of the'):
         Emulator(ramp, Space(bounds=LIMITS), engine='chebyshev', pieces={'param': 'x', 'seams': [SEAM]}).train(budget=2)
+
+
+def test_the_pieces_take_the_anisotropy_of_the_engine():
+    """A fit in pieces over a weighted total degree (`anisotropy`): every piece is fitted over that set, with its
+    own budget where `orders` gives one."""
+    nodes = samples(400)
+    values = evaluate(ramp, nodes)
+    spec = {'param': 'x', 'seams': [SEAM], 'orders': [4, 3]}
+    fitted = PiecewisePolynomialEngine(PARAMS, LIMITS, order=4, budget=4, anisotropy={'y': 2.}, pieces=spec).fit(nodes, values)
+    assert [len(piece.powers) for piece in fitted._pieces] == [9, 6]
+    assert all(piece.anisotropy == {'x': 1., 'y': 2.} for piece in fitted._pieces)
+    again = PiecewisePolynomialEngine.from_state(fitted.__getstate__())
+    point = np.array([0.7, 0.2])
+    assert np.allclose(np.asarray(again.predict(point)), np.asarray(fitted.predict(point)), rtol=0., atol=1e-14)

@@ -478,3 +478,72 @@ def test_outputs_of_one_design_share_a_factorisation(monkeypatch):
     assert np.array_equal(engine().fit(nodes, first, weights=weights).coefficients, expected['weighted'])
     assert len(calls) == 4
     assert len(polynomial._FACTORISATIONS) == polynomial.FACTORISATIONS_KEPT
+
+
+# ── a weighted total degree ───────────────────────────────────────────────────
+
+def test_a_weighted_total_degree_is_the_set_its_definition_names():
+    """`weights` charges each axis its own price per degree against the budget. Against the definition on a case
+    small enough to enumerate; with every weight 1 it is the plain total degree, term for term; a sum of float
+    weights that equals the budget up to rounding (0.1 + 0.2 + 0.7) is inside; and it is a rule of the total
+    degree only."""
+    import itertools
+    orders = [4, 4, 3]
+    for weights in ([1., 2., 3.], [1.5, 1., 2.5], [1., 1., 1.]):
+        for budget in range(6):
+            brute = sorted(alpha for alpha in itertools.product(*[range(o + 1) for o in orders])
+                           if sum(w * a for w, a in zip(weights, alpha)) <= budget + 1e-9)
+            got = multi_index_set(orders, budget=budget, weights=weights)
+            assert [tuple(row) for row in got] == brute
+    plain = multi_index_set(orders, budget=4)
+    assert np.array_equal(multi_index_set(orders, budget=4, weights=[1., 1., 1.]), plain)
+    # x alone to degree 4, y at twice the price to 2, and the mixed terms that fit: 5 + 3 + 1
+    assert len(multi_index_set([4, 4], budget=4, weights=[1., 2.])) == 9
+    assert (1, 1, 1) in [tuple(row) for row in multi_index_set([1, 1, 1], budget=1, weights=[0.1, 0.2, 0.7])]
+    with pytest.raises(ValueError, match='total'):
+        multi_index_set([2, 2], budget=2, interaction='hyperbolic', weights=[1., 2.])
+    with pytest.raises(ValueError, match='positive'):
+        multi_index_set([2, 2], budget=2, weights=[1., 0.])
+
+
+def test_the_anisotropy_option_fits_the_weighted_set_and_survives_a_round_trip():
+    """`anisotropy` is the engine's name for those weights (`fit` already has sample `weights`): the fit holds the
+    weighted set's terms and no others, a polynomial inside that set is recovered to rounding where one outside
+    it is not, a parameter not named has weight 1, and a state written and read back predicts the same."""
+    limits = {'x': (-1., 1.), 'y': (-1., 1.)}
+    rng = np.random.default_rng(3)
+    nodes = rng.uniform(-1., 1., size=(200, 2))
+    x, y = nodes[:, 0], nodes[:, 1]
+    inside = (1. + x - 2. * x ** 4 + 0.5 * y ** 2 + x ** 2 * y)[:, None]       # x^4, y^2, x^2 y: costs 4, 4, 4
+    outside = (x ** 3 * y)[:, None]                                            # costs 5
+    engine = PolynomialEngine(['x', 'y'], limits, order=4, budget=4, anisotropy={'y': 2.})
+    assert engine.anisotropy == {'x': 1., 'y': 2.} and engine.nterms == 9
+    fitted = engine.fit(nodes, inside)
+    assert len(fitted.powers) == 9 and fitted.powers[:, 1].max() == 2
+    assert fitted.residual < 1e-12
+    assert PolynomialEngine(['x', 'y'], limits, order=4, budget=4, anisotropy={'y': 2.}).fit(nodes, outside).residual > 1e-2
+    assert PolynomialEngine(['x', 'y'], limits, order=4, budget=4).fit(nodes, outside).residual < 1e-12
+    again = PolynomialEngine.from_state(fitted.__getstate__())
+    assert again.anisotropy == fitted.anisotropy and again.nterms == 9
+    point = np.array([0.3, -0.7])
+    assert np.allclose(np.asarray(again.predict(point)), np.asarray(fitted.predict(point)), rtol=0., atol=1e-14)
+    # without the option the state has no such key, and reads back plain
+    plain = PolynomialEngine(['x', 'y'], limits, order=4, budget=4).fit(nodes, inside)
+    assert 'anisotropy' not in plain.__getstate__() and PolynomialEngine.from_state(plain.__getstate__()).anisotropy is None
+
+
+def test_one_output_takes_a_weighted_set_on_the_nodes_of_the_plain_engine():
+    """How it is meant to be used: the nodes are laid out by the plain engine, and an output that depends weakly on
+    a parameter is fitted over a weighted set of a higher budget on the same nodes (`per_output`), the others as
+    before."""
+    def two(params):
+        a, t = params['amplitude'], params['tilt']
+        return {'steep': K * (1. + a ** 5 + 0.1 * t), 'pk': a * K ** (-1.5 + 0.2 * t)}
+    emulator = Emulator(two, space(), engine='polynomial')
+    emulator.train(order=3, oversampling=3., per_output={'steep': {'order': 5, 'budget': 5, 'anisotropy': {'tilt': 5.}}})
+    steep, pk = emulator._engines['steep'][0], emulator._engines['pk'][0]
+    assert steep.anisotropy == {'amplitude': 1., 'tilt': 5.} and pk.anisotropy is None
+    assert len(steep.powers) == 7 and len(pk.powers) == 10       # amplitude^0..5 and tilt alone; total degree 3
+    truth = two(POINT)
+    predicted = emulator.predict(**POINT)
+    assert np.allclose(predicted['steep'], truth['steep'], rtol=1e-9)
