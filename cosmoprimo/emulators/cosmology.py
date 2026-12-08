@@ -1125,6 +1125,11 @@ _BACKGROUND_DEFAULT = ('efunc', 'comoving_radial_distance', 'angular_diameter_di
 #: Background quantities that are one number rather than a function of z.
 _BACKGROUND_SCALAR = ('age',)
 
+#: Background quantities served between the redshift nodes through their ratio to the analytic background
+#: (:meth:`BackgroundEmulator.section_class`): the distances, which vanish at z = 0.
+_BACKGROUND_RATIO = ('comoving_radial_distance', 'comoving_transverse_distance', 'angular_diameter_distance',
+                     'luminosity_distance')
+
 
 class BackgroundEmulator(SectionEmulator):
     """Distances and growth over a redshift grid.
@@ -1232,12 +1237,46 @@ class BackgroundEmulator(SectionEmulator):
                 'analytic': self.analytic}
 
     def section_class(self, source, prefix=''):
-        from cosmoprimo.cosmology import BaseSection
+        r"""The background section serving the predictions back.
+
+        Between the redshift nodes a distance is served as (the node values' ratio to the analytic background,
+        interpolated in z) times (the analytic background at the redshift asked for), when the section is
+        ``analytic`` (:data:`_BACKGROUND_RATIO`). The other quantities, and every quantity of a section that is
+        not ``analytic``, are interpolated over the nodes as they are.
+
+        Why: a distance starts at zero and is not a low-order function of z near it, while its ratio to the
+        analytic background is flat (1 to 2e-4). Interpolating the distance itself over a coarse grid -- the 15
+        nodes over 0 <= z <= 3 of the DESI full-shape and CMB files, the first two at z = 0 and 0.295 -- gave a
+        luminosity distance 0.22% too large at z = 0.05 (4.8e-3 mag), 0.13% at 0.1, 0.07% at 0.15, and within
+        3e-5 above the second node: nothing a BAO measurement at or near a node sees, and about 1 in chi2 for a
+        supernova sample (Union3; DESI-DR2-MG Unblinding/CombinedProbesNOTES.md, 2026-12-07). At the nodes the
+        two ways agree exactly, so a file serves what it served before at its nodes.
+
+        The ratio at a node where the analytic distance is zero (z = 0) is that of the nearest node where it is
+        not: the limit of the ratio at z -> 0 is finite, and the product is zero there whatever it is.
+        """
+        from cosmoprimo.cosmology import BaseSection, BaseEngine, DefaultBackground
         from cosmoprimo.jax import Interpolator1D
 
         emulator = self
 
         scalars = emulator.scalars
+        by_ratio = tuple(name for name in emulator.of if emulator.analytic and name in _BACKGROUND_RATIO)
+        # the nodes where a distance vanishes: static, a property of the grid
+        zero = emulator.z == 0.
+        if by_ratio and zero.all():
+            by_ratio = ()
+        if by_ratio:
+            # for each node, the nearest node with z > 0 (itself when z > 0)
+            positive = np.flatnonzero(~zero)
+            nearest = np.array([index if not zero[index] else positive[np.argmin(np.abs(emulator.z[positive] - emulator.z[index]))]
+                                for index in range(emulator.z.size)])
+
+        class AnalyticEngine(BaseEngine):
+            # jax-backed whatever the parameters look like, as the emulated engine it accompanies (see
+            # `emulated_engine`): the redshift it is asked at may be a tracer when the parameters are not
+            _use_jax = True
+            _np = jnp
 
         class Background(BaseSection):
 
@@ -1249,7 +1288,14 @@ class BackgroundEmulator(SectionEmulator):
                 # a nan prediction (a point outside the trained region) passes straight through:
                 # `Interpolator1D` sanitises what its solve sees and puts the nan back itself
                 self._interp = {name: Interpolator1D(emulator.z, values[f'{prefix}{name}'])
-                                for name in emulator.of if name not in scalars}
+                                for name in emulator.of if name not in scalars and name not in by_ratio}
+                if by_ratio:
+                    # the analytic background of THIS cosmology, the one the node values were divided by when
+                    # they were fitted (`scaling`); built from the parameters, no Boltzmann call
+                    self._analytic = DefaultBackground(AnalyticEngine(engine._cosmology.clone(engine=AnalyticEngine)))
+                    for name in by_ratio:
+                        ratio = values[f'{prefix}{name}'] / _guard(getattr(self._analytic, name)(emulator.z))
+                        self._interp[name] = Interpolator1D(emulator.z, ratio[..., nearest])
 
         def _make(name):
 
@@ -1257,10 +1303,14 @@ class BackgroundEmulator(SectionEmulator):
                 # `jnp` rather than `np`: a redshift may be a tracer -- a supernova likelihood
                 # that fits its own redshift errors differentiates through this -- and
                 # `np.asarray` on a tracer is a TracerArrayConversionError
-                return self._interp[name](jnp.asarray(z))
+                z = jnp.asarray(z)
+                if name in by_ratio:
+                    return self._interp[name](z) * getattr(self._analytic, name)(z)
+                return self._interp[name](z)
 
             getter.__name__ = name
-            getter.__doc__ = f'Emulated :meth:`{name}`, interpolated over the training grid.'
+            getter.__doc__ = (f'Emulated :meth:`{name}`: ' + ('the ratio to the analytic background interpolated over the training grid, '
+                              'times the analytic background.' if name in by_ratio else 'interpolated over the training grid.'))
             return getter
 
         def _make_scalar(name):
