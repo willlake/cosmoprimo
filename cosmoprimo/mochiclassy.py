@@ -24,6 +24,93 @@ _parameters_smg_names = {
 }
 _gravity_model_aliases = {'no_slip_gravity': 'hill_valley'}
 
+# Softly Broken Shift Symmetric gravity (Calderon & Linder, arXiv:2611.07035), gravity_model='sbss': a covariant
+# theory whose scalar is all of the dark energy, so mochi_class has no expansion_model for it (here
+# expansion_model='sbss' is accepted and means the scalar's own expansion). mochi_class takes
+# parameters_smg = [n, r, u_ref (, f_ini (, amp))]; the scalar inputs below are laid over it by
+# MochiClassEngine._assemble_sbss_params ('r' is cosmoprimo's tensor-to-scalar ratio and 'r_smg' a
+# hill_valley / propto_omega input, hence the suffix):
+#   n_sbss        exponent of the kinetic term, 0 < n < 1/2
+#   r_sbss        lambda_k / lambda_g
+#   tu_sbss       the symmetry breaking u = dln V_g / dln a, as u_ref = 1e-7 sinh(tu_sbss): u EXTRAPOLATED to
+#                 Omega_de = 1e-3 along its radiation-era scaling (mochi_class' own input)
+#   tu_star_sbss  the same, for the value u actually HAS when Omega_de first reaches 1e-3: u_star = 1e-7 sinh(tu_star_sbss).
+#                 Either one or the other; the one that is not given is derived (Background.sbss_pivot).
+#   u_ref_sbss    u_ref itself, in place of tu_sbss
+#   tf_sbss       braiding fraction x_g / Omega_de at the start, as a fraction of its healthy window:
+#                 f_ini = 2n + tf_sbss [6n / (4n + 1) - 2n], 0 < tf_sbss < 1. Left out: the value with c_s^2 = 1.
+#   f_ini_sbss    f_ini itself, in place of tf_sbss
+_sbss_input_names = ('n_sbss', 'r_sbss', 'tu_sbss', 'tu_star_sbss', 'u_ref_sbss', 'tf_sbss', 'f_ini_sbss')
+#: Dark energy fraction at which the symmetry breaking of SBSS gravity is quoted (mochi_class' _SBSS_OMEGA_REF_).
+SBSS_OMEGA_REF = 1e-3
+
+
+def sbss_u_ref(tu):
+    """``u = 1e-7 sinh(t_u)``, the sampling variable of arXiv:2611.07035 (its eq. C.2)."""
+    return 1e-7 * np.sinh(tu)
+
+
+def sbss_tu(u):
+    """Inverse of :func:`sbss_u_ref`."""
+    return np.arcsinh(1e7 * np.asarray(u, dtype='f8'))
+
+
+def sbss_f_window(n):
+    """Healthy window of the braiding fraction ``x_g / Omega_de`` of SBSS gravity in the radiation era:
+    gradient instability below ``2n``, ghost above ``6n / (4n + 1)``."""
+    return 2. * n, 6. * n / (4. * n + 1.)
+
+
+def sbss_f_baseline(n):
+    """Braiding fraction with ``c_s^2 = 1`` in the radiation era: the baseline of arXiv:2611.07035."""
+    return 6. * n * (1. - n) / (2. + n - 4. * n**2)
+
+
+def sbss_pivot(table, n, u_ref, Omega_ref=SBSS_OMEGA_REF):
+    r"""
+    Softly Broken Shift Symmetric gravity: the symmetry breaking :math:`u = d\ln V_g / d\ln a` when the dark
+    energy fraction first reaches ``Omega_ref``, read off mochi_class' background ``table``.
+
+    ``u_ref``, mochi_class' input, is :math:`u` extrapolated to that reference along the scaling of the
+    radiation era, :math:`u \propto \Omega_{\rm de}^{s}`, :math:`s = (5 - 4n) / [2 (2 - n)]`; the value
+    reached is smaller, by a factor that depends on :math:`n` and on the initial braiding fraction (0.84 for
+    :math:`n = 1/4`, 0.70 for :math:`n = 1/8` at the baseline). It is obtained from the field:
+    :math:`u = -\lambda_g \varphi\, d\ln\varphi / d\ln a \propto e^{\phi} \phi' / (aH)` for mochi_class'
+    :math:`\phi = \ln\varphi`, equal to :math:`u_{\rm ref} (\Omega_{\rm de} / 10^{-3})^{s}` in the first row.
+
+    Returns a dict: ``u_star``, ``tu_star`` (:math:`{\rm asinh}(10^{7} u_\star)`), ``z_star``, and ``u_ref``,
+    ``tu`` of the input; ``u_star``, ``tu_star``, ``z_star`` are NaN if the fraction never crosses the reference
+    upwards in the table.
+    """
+    from scipy import interpolate, optimize
+    names = table.dtype.names or ()
+    for name in ('(.)rho_smg', 'phi_smg', "phi'"):
+        if name not in names:
+            raise CosmologyInputError('mochi_class did not output "{}": sbss_pivot needs gravity_model="sbss"'.format(name))
+    a = 1. / (1. + table['z'])
+    order = np.argsort(a)
+    a, H = a[order], table['H [1/Mpc]'][order]
+    lna = np.log(a)
+    Omega_de = table['(.)rho_smg'][order] / H**2
+    toret = {'u_ref': float(u_ref), 'tu': float(sbss_tu(u_ref)), 'u_star': np.nan, 'tu_star': np.nan, 'z_star': np.nan}
+    y = np.log(Omega_de / Omega_ref)
+    index = np.flatnonzero((y[:-1] < 0.) & (y[1:] >= 0.))
+    if not index.size:
+        return toret
+    i = index[0]
+    sl = slice(max(i - 20, 0), i + 22)
+    N = optimize.brentq(interpolate.CubicSpline(lna[sl], y[sl]), lna[i], lna[i + 1], xtol=1e-14)
+    toret['z_star'] = float(np.expm1(-N))
+    if u_ref == 0.:
+        toret.update(u_star=0., tu_star=0.)
+        return toret
+    s = (5. - 4. * n) / (2. * (2. - n))
+    phi, dphi = table['phi_smg'][order], table["phi'"][order] / (a * H)
+    ln_u = np.log(abs(u_ref)) + s * y[0] + (phi - phi[0]) + np.log(dphi / dphi[0])
+    u_star = np.sign(u_ref) * np.exp(float(interpolate.CubicSpline(lna[sl], ln_u[sl])(N)))
+    toret.update(u_star=float(u_star), tu_star=float(sbss_tu(u_star)))
+    return toret
+
 # Initial guess of Omega_smg for mochi_class' closure equation (the first entry of expansion_smg);
 # only has to be in the ballpark of 1 - Omega_m.
 _omega_smg_guess = 0.7
@@ -50,7 +137,7 @@ class MochiClassEngine(classy.ClassEngine):
     _extra_input_parameters = frozenset(_smg_parameters) | frozenset(
         name for names in _parameters_smg_names.values() for name in names) | frozenset(
         ('r_smg', 'm_smg', 'mfrac_smg', 'dlnm2_max', 'dlnm2_early_max', 'a_early', 'c_M_max',
-         'pert_ic_tolerance_smg', 'skip_stability_tests_smg', 'output_background_smg'))
+         'pert_ic_tolerance_smg', 'skip_stability_tests_smg', 'output_background_smg')) | frozenset(_sbss_input_names)
 
     def _set_classy(self, params):
 
@@ -94,6 +181,12 @@ class MochiClassEngine(classy.ClassEngine):
         Nothing changes for a call that spells everything the mochi_class way.
         """
         gravity_model = params.get('gravity_model', None)
+        self._sbss = None
+        if gravity_model is not None and str(gravity_model).lower() in ('sbss', 'softly_broken_shift_symmetry'):
+            return self._assemble_sbss_params(params)
+        if any(name in params for name in _sbss_input_names):
+            raise CosmologyInputError('{} are inputs of gravity_model="sbss", not of {!r}'.format(
+                                      ', '.join(name for name in _sbss_input_names if name in params), gravity_model))
         if gravity_model is not None:
             model = _gravity_model_aliases.get(str(gravity_model), str(gravity_model))
             names = _parameters_smg_names.get(model, None)
@@ -189,6 +282,171 @@ class MochiClassEngine(classy.ClassEngine):
         return params
 
 
+def _assemble_sbss_params(self, params):
+    r"""
+    Softly Broken Shift Symmetric gravity (arXiv:2611.07035), ``gravity_model='sbss'``: lay the scalar inputs
+    (:data:`_sbss_input_names`) over mochi_class' ``parameters_smg = [n, r, u_ref (, f_ini (, amp))]``.
+
+    - ``n_sbss``, ``r_sbss``: entries 0 and 1.
+    - The symmetry breaking, one of: ``tu_sbss`` (``u_ref = 1e-7 sinh(tu_sbss)``, mochi_class' own input: the value
+      extrapolated to :math:`\Omega_{\rm de} = 10^{-3}` along the radiation-era scaling); ``u_ref_sbss``;
+      ``tu_star_sbss``, the value :math:`u` actually has there, for which ``u_ref`` is found by a root search
+      on the background (:func:`_sbss_u_ref_of_pivot`: about ten backgrounds, 2 s).
+    - The initial braiding fraction, at most one of ``tf_sbss`` (a fraction of the healthy window) and
+      ``f_ini_sbss``; neither: mochi_class' default, the value with :math:`c_s^2 = 1`.
+
+    A name given alongside ``parameters_smg`` overrides that entry. The scalar is all of the dark energy:
+    ``Omega_Lambda = 0``, ``Omega_fld = 0`` and ``Omega_smg = -1`` (found by shooting) are set unless given; the
+    fluid keys are dropped; ``expansion_model`` may be left out or be ``'sbss'`` (the scalar's own expansion, the
+    only one this theory has), and any other value is refused.
+    The model inputs are kept in ``self._sbss`` for the derived quantities (:meth:`Background.sbss_pivot`).
+    """
+    given = {name: params.pop(name) for name in _sbss_input_names if name in params}
+    # A covariant theory has no expansion_model in mochi_class: the scalar is the dark energy. For a caller that
+    # names the expansion of every model, expansion_model='sbss' says just that; anything else is refused.
+    expansion_model = params.pop('expansion_model', None)
+    if expansion_model is not None and str(expansion_model).lower() != 'sbss':
+        raise CosmologyInputError('gravity_model="sbss" is a covariant theory: the scalar is the dark energy, and the only '
+                                  'expansion_model it takes is "sbss" (got {!r})'.format(expansion_model))
+    w0, wa = float(self._params.get('w0_fld', -1.)), float(self._params.get('wa_fld', 0.))
+    if (w0, wa) != (-1., 0.):
+        raise CosmologyInputError('gravity_model="sbss": the dark energy is the scalar, w0_fld = {:g} and wa_fld = {:g} '
+                                  'cannot be given'.format(w0, wa))
+    for name in ('w0_fld', 'wa_fld', 'cs2_fld', 'use_ppf', 'fluid_equation_of_state', 'expansion_smg'):
+        params.pop(name, None)
+    for name, value in (('Omega_Lambda', 0.), ('Omega_fld', 0.), ('Omega_smg', -1.)):
+        params.setdefault(name, value)
+
+    values = params.get('parameters_smg', None)
+    if values is None:
+        values = []
+    elif isinstance(values, str):
+        values = [float(v) for v in values.split(',')]
+    else:
+        values = [float(v) for v in values]
+    if len(values) > 5:
+        raise CosmologyInputError('gravity_model="sbss" takes parameters_smg = [n, r, u_ref (, f_ini (, amp))], got {:d} entries'.format(len(values)))
+
+    def entry(index, *names):
+        found = [name for name in names if name in given]
+        if len(found) > 1:
+            raise CosmologyInputError('gravity_model="sbss": give one of {}, not {}'.format(', '.join(names), ' and '.join(found)))
+        return found[0] if found else None
+
+    def required(index, name):
+        if name in given:
+            return float(given[name])
+        if len(values) > index:
+            return values[index]
+        raise CosmologyInputError('gravity_model="sbss": {} (or parameters_smg) is missing'.format(name))
+
+    n, r = required(0, 'n_sbss'), required(1, 'r_sbss')
+    if not 0. < n < 0.5:
+        raise CosmologyInputError('gravity_model="sbss": n_sbss = {:g}, but 0 < n < 1/2 is required'.format(n))
+
+    # the initial braiding fraction: None is mochi_class' default (c_s^2 = 1 initially)
+    name = entry(3, 'tf_sbss', 'f_ini_sbss')
+    f_min, f_max = sbss_f_window(n)
+    if name == 'tf_sbss':
+        tf = float(given[name])
+        if not 0. < tf < 1.:
+            raise CosmologyInputError('gravity_model="sbss": tf_sbss = {:g} is not in (0, 1), the healthy window of the '
+                                      'initial braiding fraction'.format(tf))
+        f_ini = f_min + tf * (f_max - f_min)
+    elif name == 'f_ini_sbss':
+        f_ini = float(given[name])
+    else:
+        f_ini = values[3] if len(values) > 3 else None
+    if f_ini is not None and f_ini <= 0.:
+        f_ini = None       # mochi_class' convention for "the default"
+    amp = values[4] if len(values) > 4 else None
+
+    def parameters_smg(u_ref):
+        toret = [n, r, float(u_ref)]
+        if f_ini is not None or amp is not None:
+            toret.append(-1. if f_ini is None else f_ini)
+        if amp is not None:
+            toret.append(amp)
+        return toret
+
+    name = entry(2, 'tu_sbss', 'tu_star_sbss', 'u_ref_sbss')
+    if name == 'tu_sbss':
+        u_ref = float(sbss_u_ref(float(given[name])))
+    elif name == 'u_ref_sbss':
+        u_ref = float(given[name])
+    elif name == 'tu_star_sbss':
+        u_ref = _sbss_u_ref_of_pivot(params, parameters_smg, n, float(given[name]))
+    elif len(values) > 2:
+        u_ref = values[2]
+    else:
+        raise CosmologyInputError('gravity_model="sbss": tu_sbss, tu_star_sbss or u_ref_sbss (or parameters_smg) is missing')
+
+    params['gravity_model'] = 'sbss'
+    params['parameters_smg'] = parameters_smg(u_ref)
+    self._sbss = {'n': n, 'r': r, 'u_ref': u_ref, 'tu': float(sbss_tu(u_ref)), 'f_ini': sbss_f_baseline(n) if f_ini is None else f_ini}
+    self._sbss['tf'] = (self._sbss['f_ini'] - f_min) / (f_max - f_min)
+    return params
+
+
+def _sbss_u_ref_of_pivot(params, parameters_smg, n, tu_star, tol=1e-9):
+    r"""
+    The ``u_ref`` of SBSS gravity for which :math:`u = 10^{-7} \sinh(t_\star)` when the dark energy fraction
+    first reaches :math:`10^{-3}` (``tu_star``): a root search on ``tu`` with mochi_class' background (and its
+    shooting) at each trial. The value reached is below the input (:func:`sbss_pivot`), by a factor that is not
+    a constant of the model, so the search starts at ``tu = tu_star`` and brackets upwards.
+
+    ``params`` are the CLASS inputs without the model's own, ``parameters_smg`` a function of ``u_ref`` that
+    returns them. Raises :class:`CosmologyComputationError` when no input gives the requested value (no viable
+    history, or the reference is never crossed).
+    """
+    from scipy import optimize
+    if tu_star == 0.:
+        return 0.
+    if tu_star < 0.:
+        raise CosmologyInputError('gravity_model="sbss": tu_star_sbss = {:g} must be >= 0'.format(tu_star))
+
+    def tu_star_of(tu):
+        u_ref = float(sbss_u_ref(tu))
+        trial = dict(params, gravity_model='sbss', parameters_smg=parameters_smg(u_ref), output='')
+        trial['output_background_smg'] = max(int(trial.get('output_background_smg', 0)), _output_background_smg)
+        try:
+            table = mochiclass.Background(mochiclass.ClassEngine(trial)).table()
+        except (mochiclass.ClassInputError, mochiclass.ClassComputationError):
+            return np.nan
+        return sbss_pivot(table, n, u_ref)['tu_star']
+
+    lo, f_lo = tu_star, tu_star_of(tu_star)
+    if not np.isfinite(f_lo):
+        raise CosmologyComputationError('gravity_model="sbss": no history at tu_sbss = tu_star_sbss = {:g}, where the search '
+                                        'for tu_star_sbss starts'.format(tu_star))
+    f_lo -= tu_star       # <= 0: the value at the reference is below the input
+    if f_lo >= 0.:
+        hi, f_hi = lo, f_lo
+        lo, f_lo = tu_star - 0.5, tu_star_of(tu_star - 0.5) - tu_star
+    else:
+        step, hi, f_hi = 0.5, None, np.nan
+        for _ in range(12):
+            trial = lo + step
+            value = tu_star_of(trial) - tu_star
+            if not np.isfinite(value):
+                step *= 0.5      # no history there: come back towards the last one
+                continue
+            if value >= 0.:
+                hi, f_hi = trial, value
+                break
+            lo, f_lo = trial, value
+        if hi is None:
+            raise CosmologyComputationError('gravity_model="sbss": no input gives tu_star_sbss = {:g} (reached {:g} at '
+                                            'tu_sbss = {:g}, beyond which no history was found)'.format(tu_star, f_lo + tu_star, lo))
+    if not (np.isfinite(f_lo) and f_lo <= 0. <= f_hi):
+        raise CosmologyComputationError('gravity_model="sbss": could not bracket tu_star_sbss = {:g}'.format(tu_star))
+    tu = optimize.brentq(lambda tu: tu_star_of(tu) - tu_star, lo, hi, xtol=tol, rtol=1e-12)
+    return float(sbss_u_ref(tu))
+
+
+MochiClassEngine._assemble_sbss_params = _assemble_sbss_params
+
+
 def _flatarray(func):
     """Decorator to make ``func(self, x)`` accept any array shape (and scalars)."""
     from functools import wraps
@@ -231,7 +489,91 @@ class Background(classy.BaseClassBackground, mochiclass.Background):
     :math:`\mu = h_{1} (D_{0} + N_{5} k^{2}) / (D_{0} + N_{3} k^{2})`, which are smooth where :math:`h_{3}`,
     :math:`h_{5}` have their pole (:math:`\mu^{2} = 0`); :meth:`qs_pole_scale` gives the pole of the
     quasi-static expression that remains.
+
+    For a theory whose scalar is the dark energy (``gravity_model='sbss'``, arXiv:2611.07035) the expansion
+    is not that of a :math:`(w_0, w_a)` fluid: :meth:`de_interpolators` tabulates the dark energy for fkptjax,
+    and :meth:`sbss_pivot` gives the model's symmetry breaking at its reference epoch. Beware that
+    ``growth_factor`` and ``growth_rate`` are CLASS' background growth columns, which solve the growth equation
+    of general relativity on this expansion: for a modified-gravity model they are not the growth of the model
+    (1 to 3% low in :math:`f` for SBSS gravity). Use the power spectrum, or the growth equation with :meth:`Y`.
     """
+
+    def __init__(self, engine):
+        super(Background, self).__init__(engine)
+        # Softly Broken Shift Symmetric gravity: the model inputs (n, r, u_ref, f_ini), None for any other model
+        self._sbss = getattr(engine, '_sbss', None)
+
+    @property
+    def tabulated_de(self):
+        """Whether the dark energy of this cosmology is NOT a :math:`(w_0, w_a)` fluid, so that a code which
+        integrates growth on the background (fkptjax) needs it as a table, :meth:`de_interpolators`, in place of
+        ``w0_fld``, ``wa_fld``: true for ``gravity_model='sbss'``, whose scalar is the dark energy."""
+        return self._sbss is not None
+
+    def sbss_pivot(self):
+        r"""
+        Softly Broken Shift Symmetric gravity (``gravity_model='sbss'``): the symmetry breaking
+        :math:`u = d\ln V_g / d\ln a` when the dark energy fraction first reaches :math:`10^{-3}`, with the input
+        beside it. See :func:`sbss_pivot`.
+
+        The model has two numbers that can be called ":math:`u` at :math:`\Omega_{\rm de} = 10^{-3}`": the
+        engine's input ``u_ref = 1e-7 sinh(tu)`` (``tu_sbss``), extrapolated there along the radiation-era
+        scaling, and the value reached, ``u_star = 1e-7 sinh(tu_star)`` (``tu_star_sbss``). Whichever was the
+        input, both are returned here, with ``z_star``, and ``n``, ``r``, ``f_ini``, ``tf`` of the model.
+        """
+        if self._sbss is None:
+            raise CosmologyInputError('sbss_pivot is for gravity_model="sbss"')
+        if getattr(self, '_sbss_pivot', None) is None:
+            self._sbss_pivot = dict(self._sbss, **sbss_pivot(self.table(), self._sbss['n'], self._sbss['u_ref']))
+        return dict(self._sbss_pivot)
+
+    def de_interpolators(self, eta=None, xnow=-3.912023):
+        r"""
+        Tabulate the dark energy of the smg sector on an :math:`\eta = \ln a` grid, in the form fkptjax takes
+        for a background that is not CPL (``de_eta_grid``, ``de_lnrho_grid``, ``de_w_grid`` of
+        ``fkptjax.ode.ModelDerivatives`` and of its table builders):
+        :math:`\ln[\rho_{\rm DE}(a) / \rho_{\rm DE}(1)]` and :math:`w_{\rm DE}(a) = p / \rho` of mochi_class'
+        ``rho_smg``, ``p_smg``.
+
+        Needed for a theory whose scalar is the dark energy (``gravity_model='sbss'``): with the best-fitting
+        :math:`(w_0, w_a)` in place of its expansion the growth rate is wrong by up to 0.6%, with
+        :math:`\Lambda` by 5 to 44%. For a parametrised model on a ``'wowa'`` expansion the table reproduces
+        the CPL formulas fkptjax already has.
+
+        Parameters
+        ----------
+        eta : array_like, default=None
+            :math:`\ln a` nodes, increasing. Default is 512 points on ``[xnow - 0.2, 0]``, the grid of
+            :meth:`eft_interpolators`.
+
+        xnow : float, default=-3.912023
+            fkptjax's integration start (:math:`z \simeq 49`); only used to build the default grid.
+
+        Returns
+        -------
+        dict of arrays, to be passed to fkptjax as keyword arguments.
+        """
+        from scipy import interpolate
+        if eta is None:
+            eta = np.linspace(xnow - 0.2, 0., 512)
+        eta = np.asarray(eta, dtype='f8').ravel()
+        table = self.table()
+        names = table.dtype.names or ()
+        for name in ('(.)rho_smg', '(.)p_smg'):
+            if name not in names:
+                raise CosmologyInputError('mochi_class did not output "{}"; de_interpolators requires the smg sector, '
+                                          'i.e. one of {} among the engine parameters'.format(name, _smg_parameters))
+        lna = -np.log1p(table['z'])
+        order = np.argsort(lna)
+        lna, rho, p = lna[order], table['(.)rho_smg'][order], table['(.)p_smg'][order]
+        if eta[0] < lna[0] or eta[-1] > lna[-1] + 1e-12:
+            raise CosmologyInputError('de_interpolators: eta in [{:.4g}, {:.4g}] is outside the background table'.format(eta[0], eta[-1]))
+        if not np.all(rho > 0.):
+            raise CosmologyComputationError('de_interpolators: the dark energy density of the smg sector is not positive everywhere')
+        eta_in = np.minimum(eta, lna[-1])
+        lnrho = interpolate.CubicSpline(lna, np.log(rho / rho[-1]))(eta_in)
+        w = interpolate.CubicSpline(lna, p / rho)(eta_in)
+        return {'de_eta_grid': eta, 'de_lnrho_grid': lnrho, 'de_w_grid': w}
 
     def _eft_of_de(self):
         r"""
