@@ -164,15 +164,19 @@ QS_A_MIN = float(np.exp(-3.912023 - 0.2))
 
 #: The pole-scale criterion (``qs_pole=True``), in h/Mpc: a model passes when the pole of the
 #: quasi-static source, ``k_pole(a) = a H sqrt(-m_QS^2 / cs2num)`` where ``m_QS^2 < 0``, stays below
-#: this over fkptjax's range (:func:`_qs_pole_scale`). 5e-3 is a quarter of the smallest k of the
-#: full-shape fits (0.02) and half the floor scale a finite-k configuration would regularise the
-#: source at (k_reg = 1e-2: the frozen denominator 1 - (k_pole / k_reg)^2 stays above 0.75). Over
-#: the six-parameter free-braiding box it keeps 99.3% of the models the former sign test
-#: ``min m_QS^2 > 0`` (``qs_mu2=True``) removed and cuts the thin layer along the stability boundary
-#: at large braiding where the pole climbs into the window (`QSPole/3_qs_mass_distribution.ipynb`,
-#: 2026-10-20). The sign test existed for the splines of h3, h5 across the pole, which the finite
-#: representation of the source (``mochiclassy.Background._eft_finite_coefficients``) removed.
-QS_K_POLE_MAX = 5e-3
+#: this over fkptjax's range (:func:`_qs_pole_scale`). **1e-2 since 2026-12-13** (the user's decision, for
+#: every model): what the criterion protects is fkptjax meeting the divergence of mu(k, a), and fkptjax
+#: looks at mu over 0.01 <= k <= 0.3 h/Mpc (its test of scale dependence, and k = 0.1 for a source it finds
+#: scale independent), so the pole has to stay below 0.01, the lower edge of that window, and no lower.
+#: Until then it was 5e-3: a quarter of the smallest k of the full-shape fits (0.02) and half of that edge,
+#: a margin, which over the six-parameter free-braiding box kept 99.3% of the models the former sign test
+#: ``min m_QS^2 > 0`` (``qs_mu2=True``) removed (`QSPole/3_qs_mass_distribution.ipynb`, 2026-10-20), but which
+#: refused SBSS gravity at the fiducial cosmology: there the pole sits at 9.1 to 9.5e-3 sqrt(Omega_m) h/Mpc
+#: whatever the model's parameters, with a negligible strength (``cosmoprimo.emulators.sbss``). No-slip
+#: models have no pole and pass at any value. The sign test existed for the splines of h3, h5 across the
+#: pole, which the finite representation of the source
+#: (``mochiclassy.Background._eft_finite_coefficients``) removed.
+QS_K_POLE_MAX = 1e-2
 
 #: H0 / h in h/Mpc (c = 1): a H in h/Mpc is a sqrt(E2) times this.
 _H0_OVER_H = 1. / 2997.92458
