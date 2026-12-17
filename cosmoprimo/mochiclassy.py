@@ -44,6 +44,27 @@ _sbss_input_names = ('n_sbss', 'r_sbss', 'tu_sbss', 'tu_star_sbss', 'u_ref_sbss'
 #: Dark energy fraction at which the symmetry breaking of SBSS gravity is quoted (mochi_class' _SBSS_OMEGA_REF_).
 SBSS_OMEGA_REF = 1e-3
 
+# No Slip gravity in its endpoint form (DESI-DR2-MG Parameterization/NoSlip_Endpoint_Model.md; the one-constant form
+# of 2026-12-17), gravity_model='noslip_endpoint': alpha_B = -2 alpha_M, alpha_T = 0, on the w0wa background, with the
+# Planck-mass history solved from the scalar's gradient condition (alpha_K + 6 alpha_M^2) c_s^2 = alpha_K Omega_DE
+# (cosmoprimo.emulators.noslip_endpoint). It is not one of mochi_class' own models:
+# MochiClassEngine._assemble_noslip_endpoint_params solves the history for the call's background and hands it over as
+# a table (mochi_class' gravity_model = external_alphas). Scalar inputs:
+#   lnM2_0      ln(M_*^2 / M_Pl^2) today, either sign: the model's one sampled parameter
+#   alpha_K     the constant kineticity, the model's one fixed constant (default: noslip_endpoint.ALPHA_K_DEFAULT);
+#               here it also enters the Planck-mass history (a shift of w by -alpha_K / 3 in its source)
+_noslip_endpoint_input_names = ('lnM2_0',)
+_noslip_endpoint_models = ('noslip_endpoint', 'no_slip_endpoint')
+#: mochi_class' own stability tests are SKIPPED for the endpoint model (skip_stability_tests_smg = 'yes', unless the call
+#: sets that key or a_min_stability_test_smg). The model is stable by construction at every time, with the margin
+#: (alpha_K + 6 alpha_M^2) c_s^2 = alpha_K Omega_DE, which is proportional to Omega_DE: wherever Omega_DE is
+#: below about 1e-8 that margin is under the round-off of the code's own c_s^2 (1e-11), and the test reports its
+#: round-off. Measured 2026-12-15 (with the earlier positive-part source): started at a = 1e-6 (the default) it refuses every model; at 1e-2 it passes the
+#: backgrounds the GR runs favour and refuses 16 of 17 models at w0 + wa = -3, where Omega_DE(a = 0.045) is 1e-10. The
+#: test changes nothing in what is computed (spectra bit-identical with it on, off, or started anywhere). The braiding
+#: limit alpha_B < 2 is not one of those tests and stays in force (cosmoprimo.emulators.noslip_endpoint.stable).
+NOSLIP_ENDPOINT_SKIP_STABILITY = 'yes'
+
 
 def sbss_u_ref(tu):
     """``u = 1e-7 sinh(t_u)``, the sampling variable of arXiv:2611.07035 (its eq. C.2)."""
@@ -137,7 +158,8 @@ class MochiClassEngine(classy.ClassEngine):
     _extra_input_parameters = frozenset(_smg_parameters) | frozenset(
         name for names in _parameters_smg_names.values() for name in names) | frozenset(
         ('r_smg', 'm_smg', 'mfrac_smg', 'dlnm2_max', 'dlnm2_early_max', 'a_early', 'c_M_max',
-         'pert_ic_tolerance_smg', 'skip_stability_tests_smg', 'output_background_smg')) | frozenset(_sbss_input_names)
+         'pert_ic_tolerance_smg', 'skip_stability_tests_smg', 'output_background_smg', 'a_min_stability_test_smg')) | frozenset(_sbss_input_names) | frozenset(
+        _noslip_endpoint_input_names)
 
     def _set_classy(self, params):
 
@@ -149,6 +171,8 @@ class MochiClassEngine(classy.ClassEngine):
 
         class _ClassEngine(mochiclass.ClassEngine):
 
+            _smg_table_file = None
+
             def compute(self, tasks):
                 try:
                     return super(_ClassEngine, self).compute(tasks)
@@ -156,8 +180,14 @@ class MochiClassEngine(classy.ClassEngine):
                     raise CosmologyInputError from exc
                 except mochiclass.ClassComputationError as exc:
                     raise CosmologyComputationError from exc
+                finally:
+                    # the table of gravity_model='noslip_endpoint': read with the background, the first thing computed
+                    if self._smg_table_file is not None:
+                        _remove_smg_table(self._smg_table_file)
+                        self._smg_table_file = None
 
         self.classy = _ClassEngine(params=params)
+        self.classy._smg_table_file = getattr(self, '_smg_table_file', None)
 
     def _assemble_smg_params(self, params):
         r"""
@@ -182,8 +212,17 @@ class MochiClassEngine(classy.ClassEngine):
         """
         gravity_model = params.get('gravity_model', None)
         self._sbss = None
+        self._noslip_endpoint = None
+        self._smg_table_file = None
         if gravity_model is not None and str(gravity_model).lower() in ('sbss', 'softly_broken_shift_symmetry'):
             return self._assemble_sbss_params(params)
+        if gravity_model is not None and str(gravity_model).lower() in _noslip_endpoint_models:
+            # the model becomes a table, and the call goes on as mochi_class' own external_alphas (the w0wa block below)
+            params = self._assemble_noslip_endpoint_params(params)
+            gravity_model = params['gravity_model']
+        elif any(name in params for name in _noslip_endpoint_input_names):
+            raise CosmologyInputError('{} are inputs of gravity_model="noslip_endpoint", not of {!r}'.format(
+                                      ', '.join(name for name in _noslip_endpoint_input_names if name in params), gravity_model))
         if any(name in params for name in _sbss_input_names):
             raise CosmologyInputError('{} are inputs of gravity_model="sbss", not of {!r}'.format(
                                       ', '.join(name for name in _sbss_input_names if name in params), gravity_model))
@@ -280,6 +319,80 @@ class MochiClassEngine(classy.ClassEngine):
             for name in ('w0_fld', 'wa_fld', 'cs2_fld', 'use_ppf', 'fluid_equation_of_state'):
                 params.pop(name, None)
         return params
+
+
+_smg_table_dir = []
+
+
+def _smg_table_path():
+    """A new file name in this process' directory of alpha tables (removed at exit)."""
+    import atexit, os, shutil, tempfile, uuid
+    if not _smg_table_dir or not os.path.isdir(_smg_table_dir[0]):
+        _smg_table_dir[:] = [tempfile.mkdtemp(prefix='cosmoprimo_smg_')]
+        atexit.register(shutil.rmtree, _smg_table_dir[0], ignore_errors=True)
+    return os.path.join(_smg_table_dir[0], 'alphas_{}.dat'.format(uuid.uuid4().hex))
+
+
+def _remove_smg_table(path):
+    import os
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+
+
+def _assemble_noslip_endpoint_params(self, params):
+    r"""
+    No Slip gravity in its endpoint form, ``gravity_model='noslip_endpoint'``
+    (``cosmoprimo.emulators.noslip_endpoint``): solve the Planck-mass history for this call's background and hand
+    it to mochi_class as ``gravity_model = external_alphas`` with a table (:math:`\ln a`, :math:`\alpha_K`,
+    :math:`\alpha_B = -2 \alpha_M`, :math:`\alpha_M`, :math:`\alpha_T = 0`) from :math:`a = 10^{-14}`.
+
+    - ``lnM2_0`` (required): :math:`\ln(M_\ast^2 / M_{\rm Pl}^2)` today.
+    - ``alpha_K`` (default ``noslip_endpoint.ALPHA_K_DEFAULT``): the kineticity, which also sets the gradient margin.
+    - The background is the w0wa one of the call (``expansion_model='wowa'``, set if left out), with at most one
+      massive-neutrino mass (several species of the same mass are fine).
+    - mochi_class' own stability tests are skipped (``skip_stability_tests_smg`` = :data:`NOSLIP_ENDPOINT_SKIP_STABILITY`)
+      unless the call sets that key or ``a_min_stability_test_smg``: the model is stable by construction at every time,
+      and where :math:`\Omega_{\rm DE}` is tiny the margin is below the round-off of mochi_class' own :math:`c_s^2`.
+
+    The table is a file of this process' temporary directory, removed once mochi_class has read it. The inputs are
+    kept in ``self._noslip_endpoint``.
+    """
+    from .emulators import noslip_endpoint as nse
+    params = dict(params)
+    given = {name: params.pop(name) for name in _noslip_endpoint_input_names + ('alpha_K',) if name in params}
+    if 'lnM2_0' not in given:
+        raise CosmologyInputError('gravity_model="noslip_endpoint": lnM2_0 (ln(M_*^2 / M_Pl^2) today) is missing')
+    if 'parameters_smg' in params or 'smg_file_name' in params:
+        raise CosmologyInputError('gravity_model="noslip_endpoint" takes lnM2_0 (, alpha_K), not parameters_smg / smg_file_name')
+    expansion_model = params.setdefault('expansion_model', 'wowa')
+    if str(expansion_model) != 'wowa' or float(params.get('Omega_fld', 0.)):
+        raise CosmologyInputError('gravity_model="noslip_endpoint" is defined on the w0wa background of the smg sector: '
+                                  'expansion_model="wowa" and Omega_fld = 0, got {!r} and Omega_fld = {}'.format(expansion_model, params.get('Omega_fld', 0.)))
+    lnM2_0 = float(given['lnM2_0'])
+    alpha_K = float(given.get('alpha_K', nse.ALPHA_K_DEFAULT))
+    if not alpha_K > 0. or not abs(lnM2_0) < nse.U_CLIP:
+        raise CosmologyInputError('gravity_model="noslip_endpoint" needs alpha_K > 0 and |lnM2_0| < {:g}, got alpha_K = {:g}, lnM2_0 = {:g}'.format(
+                                  nse.U_CLIP, alpha_K, lnM2_0))
+    p = self._params
+    h = float(p['h'])
+    m_ncdm = np.ravel(np.asarray(p['m_ncdm'], dtype='f8')) if self['N_ncdm'] else np.zeros(0)
+    if m_ncdm.size and not np.allclose(m_ncdm, m_ncdm[0], rtol=1e-12, atol=0.):
+        raise CosmologyInputError('gravity_model="noslip_endpoint": the history is solved with one massive-neutrino mass, got m_ncdm = {}'.format(m_ncdm))
+    T_ncdm = np.ravel(np.asarray(p['T_ncdm_over_cmb'], dtype='f8'))
+    cosmo = dict(h=h, omega_b=float(p['Omega_b']) * h**2, omega_cdm=float(p['Omega_cdm']) * h**2, w0=float(p['w0_fld']), wa=float(p['wa_fld']),
+                 N_ur=float(p['N_ur']), T_cmb=float(p['T_cmb']), m_ncdm=float(m_ncdm[0]) if m_ncdm.size else 0., deg_ncdm=float(m_ncdm.size),
+                 T_ncdm=float(T_ncdm[0]) if (m_ncdm.size and T_ncdm.size) else nse.T_NCDM_DEFAULT)
+    table = nse.alphas_table(lnM2_0, alpha_K=alpha_K, **cosmo)
+    path = _smg_table_path()
+    np.savetxt(path, table, fmt='%.17e')
+    self._smg_table_file = path
+    self._noslip_endpoint = dict(lnM2_0=lnM2_0, alpha_K=alpha_K, cosmo=cosmo)
+    params.update(gravity_model='external_alphas', smg_file_name=path, parameters_smg=[1.])
+    if 'skip_stability_tests_smg' not in params and 'a_min_stability_test_smg' not in params:
+        params['skip_stability_tests_smg'] = NOSLIP_ENDPOINT_SKIP_STABILITY
+    return params
 
 
 def _assemble_sbss_params(self, params):
@@ -445,6 +558,7 @@ def _sbss_u_ref_of_pivot(params, parameters_smg, n, tu_star, tol=1e-9):
 
 
 MochiClassEngine._assemble_sbss_params = _assemble_sbss_params
+MochiClassEngine._assemble_noslip_endpoint_params = _assemble_noslip_endpoint_params
 
 
 def _flatarray(func):
