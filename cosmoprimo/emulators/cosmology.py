@@ -112,7 +112,7 @@ def _noslip_endpoint_growth(z, cosmo, lnM2_0=0., alpha_K=None):
     h = cosmo['h']
     return nse.growth(z, lnM2_0, alpha_K=nse.ALPHA_K_DEFAULT if alpha_K is None else alpha_K, h=h, omega_b=cosmo['Omega_b'] * h**2,
                       omega_cdm=cosmo['Omega_cdm'] * h**2, w0=cosmo['w0_fld'], wa=cosmo['wa_fld'], N_ur=cosmo['N_ur'],
-                      m_ncdm=jnp.sum(jnp.atleast_1d(jnp.asarray(cosmo['m_ncdm'], dtype='f8'))), T_cmb=float(cosmo['T_cmb']))
+                      m_ncdm=jnp.sum(jnp.atleast_1d(jnp.asarray(cosmo['m_ncdm'], dtype='f8'))), T_cmb=cosmo['T_cmb'])
 
 
 #: The closed-form growth of a modified-gravity model relative to GR on the same background, by name:

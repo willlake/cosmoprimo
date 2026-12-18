@@ -211,8 +211,9 @@ DEFAULT_NA = 512
 
 
 def omega_g(T_cmb=2.7255):
-    """:math:`\\Omega_\\gamma h^2`, verbatim from CLASS' ``input.c`` (line 2474)."""
-    return ((4. * _sigma_B_ / _c_ * np.asarray(T_cmb, dtype='f8')**4)
+    """:math:`\\Omega_\\gamma h^2`, verbatim from CLASS' ``input.c`` (line 2474). numpy, or jax.numpy for a jax ``T_cmb``
+    (a pipeline that hands every parameter of the cosmology as a traced value)."""
+    return ((4. * _sigma_B_ / _c_ * numpy_jax(T_cmb).asarray(T_cmb, dtype='f8')**4)
             / (3. * _c_**2 * 1.e10 / _Mpc_over_m_**2 / 8. / np.pi / _G_))
 
 
