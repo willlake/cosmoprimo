@@ -122,6 +122,64 @@ def test_inputs():
     assert not np.any(sbss.stable(n, -4., 6., tf=1.2, **MASSLESS)) and not np.any(sbss.stable(n, -4., 6., tf=-0.2, **MASSLESS))
 
 
+#: (r, t_u, h, omega_b, omega_cdm) at n = 1/4 with one 0.06 eV neutrino -> mochi_class' theta_cosmomc (the CMB pilot of
+#: 2026-12-17, DESI-DR2-MG SBSSGravity/pilot_cmb.py: w0 from -1.16 to -0.65)
+ANGLE = [((-8.178679, 6.201913, 0.88635522, 0.02086795, 0.08029704), 0.0104298367),
+         ((-0.734413, 1.443925, 0.71480594, 0.02498385, 0.13992439), 0.0104307826),
+         ((-5.151877, 7.685033, 0.67757246, 0.02149615, 0.12090247), 0.0104213353),
+         ((-6.926316, 7.338781, 0.68863382, 0.02195705, 0.11905941), 0.0104078280),
+         ((-1.297086, 12.025671, 0.51767545, 0.02393227, 0.17715570), 0.0104144991)]
+
+
+def test_distance_and_acoustic_angle():
+    import jax
+    from scipy.integrate import simpson
+
+    r, tu, h, omega_b, omega_cdm = (np.array(column) for column in zip(*[item[0] for item in ANGLE]))
+    exact = np.array([item[1] for item in ANGLE])
+    cosmo = dict(h=h, omega_b=omega_b, omega_cdm=omega_cdm, m_ncdm=0.06, N_ur=2.0328)
+    a = sbss.acoustic_angle(0.25, r, tu, **cosmo)
+    # the closed form sits 3.3e-4 (omega_cdm = 0.18) to 4.1e-4 (0.08) above the exact angle whatever the dark energy:
+    # with the model's own distance the offset is that of LCDM at the same densities, a function of them alone
+    offset = a['theta'] / exact - 1.
+    assert np.allclose(offset, [4.059e-4, 3.532e-4, 3.693e-4, 3.705e-4, 3.304e-4], rtol=0., atol=3e-7), offset
+    # ... which the closed form alone does not have: the model moves the distance by 0.3% to 2% at these five
+    assert np.all(np.abs(a['distance_ratio'] - 1.) > 2e-3) and np.all(np.abs(a['distance_ratio'] - 1.) < 6e-2)
+    # the distance against a quadrature of the history itself, and the LCDM one against its closed integrand
+    z = a['z_star_cmb'][0]
+    eta = np.linspace(-np.log1p(z), 0., 4097)
+    s = sbss.solve(0.25, r[0], tu[0], eta=eta, **{name: value[0] if np.ndim(value) else value for name, value in cosmo.items()})
+    assert abs(simpson(np.exp(-eta) / np.sqrt(s['E2']), x=eta) / a['distance'][0] - 1.) < 1e-8
+    rest = s['E2'] * (1. - s['Omega_de'])
+    assert abs(simpson(np.exp(-eta) / np.sqrt(rest + 1. - rest[-1]), x=eta) / a['distance_lcdm'][0] - 1.) < 1e-8
+    assert np.allclose(sbss.distance_ratio(0.25, r, tu, a['z_star_cmb'], nquad=2048, **cosmo)['distance_ratio'], a['distance_ratio'], rtol=1e-9)
+    # one model, and traced, agree with the batch
+    one = sbss.acoustic_angle(0.25, r[1], tu[1], h=h[1], omega_b=omega_b[1], omega_cdm=omega_cdm[1], m_ncdm=0.06, N_ur=2.0328)
+    assert np.ndim(one['theta']) == 0 and abs(one['theta'] / a['theta'][1] - 1.) < 1e-12
+    traced = jax.jit(jax.vmap(lambda r, tu, h, omega_b, omega_cdm: sbss.acoustic_angle(0.25, r, tu, h=h, omega_b=omega_b, omega_cdm=omega_cdm, m_ncdm=0.06, N_ur=2.0328)['theta']))
+    assert np.allclose(np.asarray(traced(r, tu, h, omega_b, omega_cdm)), a['theta'], rtol=1e-12)
+    # the inverse: the h of an angle, nan where the bracket holds none
+    found, info = sbss.solve_acoustic_angle(a['theta'], 0.25, r, tu, omega_b=omega_b, omega_cdm=omega_cdm, m_ncdm=0.06, N_ur=2.0328)
+    assert np.all(info['found']) and np.allclose(found, h, rtol=0., atol=2e-8) and np.allclose(info['w0'], a['w0'], atol=1e-6)
+    none, info = sbss.solve_acoustic_angle(np.array([0.0090, 0.0125]), 0.25, -3., 8., omega_b=0.0224, omega_cdm=0.12, m_ncdm=0.06, N_ur=2.0328)
+    assert np.all(np.isnan(none)) and not np.any(info['found'])
+
+
+def test_emulator_cut():
+    # the emulators' cut on the equation of state today and on the early dark energy: for r < 0 the (r, t_u) plane
+    # at n = 1/4 is viable everywhere, and the cut keeps the plateau and the rise (72%)
+    r, tu = np.meshgrid(np.linspace(-10., 0., 21), np.linspace(0., 13., 27), indexing='ij')
+    plain = sbss.stable(0.25, r, tu, qs_pole=True)
+    w0 = sbss.stable(0.25, r, tu, qs_pole=True, w0_max=-0.5)
+    both = sbss.stable(0.25, r, tu, qs_pole=True, w0_max=-0.5, early_max=0.01, z_early=10.)
+    s = sbss.solve(0.25, r, tu, eta=np.array([-np.log(11.)]))
+    assert plain.all()
+    assert np.array_equal(w0, s['w0'] < -0.5) and np.array_equal(both, (s['w0'] < -0.5) & (s['Omega_de'][..., 0] < 0.01))
+    assert 0.70 < both.mean() < 0.75 and both.sum() <= w0.sum()
+    # the plateau: r does not matter at t_u = 0, and w0 < -1 there
+    assert np.allclose(s['w0'][:, 0], s['w0'][0, 0], atol=1e-9) and s['w0'][0, 0] < -1.
+
+
 if __name__ == '__main__':
 
     test_verdicts_reproduce_mochiclass()
@@ -129,4 +187,6 @@ if __name__ == '__main__':
     test_pivot_and_inverse_map()
     test_source_and_table()
     test_inputs()
+    test_distance_and_acoustic_angle()
+    test_emulator_cut()
     print('all tests passed')

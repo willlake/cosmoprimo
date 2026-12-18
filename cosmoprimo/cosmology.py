@@ -3013,6 +3013,11 @@ class DefaultBackground(BaseBackground):
         super().__init__(engine)
         self._cache = {}
 
+    def _w_de(self, z):
+        """Equation of state of the dark energy at ``z``, as the growth equation reads it: the w0wa form of
+        :meth:`rho_de`. A background whose dark energy is not that fluid overrides both."""
+        return self.w0_fld + z / (1. + z) * self.wa_fld
+
     @utils.flatarray()
     def rho_ncdm(self, z, species=None):
         r"""
@@ -3206,7 +3211,7 @@ class DefaultBackground(BaseBackground):
 
             def f1(eta):
                 z = self._np.exp(- eta) - 1.
-                w_fld = self.w0_fld + z / (1. + z) * self.wa_fld
+                w_fld = self._w_de(z)
                 adotdot_over_a_over_H2 = -1. / 2. * (
                     1. - self.Omega_k(z) + self.Omega_r(z) + 3 * w_fld * self.Omega_de(z))
                 return  - 1. - adotdot_over_a_over_H2
