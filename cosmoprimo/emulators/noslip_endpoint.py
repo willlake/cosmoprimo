@@ -392,7 +392,7 @@ def stable(lnM2_0, alpha_K=ALPHA_K_DEFAULT, **cosmo):
     return s['history'] & (xnp.asarray(alpha_K) > 0.) & (s['min_alpha_cs2'] > 0.) & (s['max_alpha_B'] < ALPHA_B_MAX)
 
 
-def growth(z, lnM2_0, alpha_K=ALPHA_K_DEFAULT, **cosmo):
+def growth(z, lnM2_0, alpha_K=ALPHA_K_DEFAULT, n_grid=None, **cosmo):
     r"""
     The closed-form linear growth of the model relative to GR on the same background, at the redshifts ``z`` (a fixed
     numpy grid): :math:`(D / D_{\rm GR}, f / f_{\rm GR})`, from the growth equation with
@@ -404,8 +404,15 @@ def growth(z, lnM2_0, alpha_K=ALPHA_K_DEFAULT, **cosmo):
     percentile, and :math:`f \sigma_8` to 0.01% and 0.05%, where the modification itself is 4.5% and 18%; an emulator
     that divides by it fits that remainder. Below :math:`k \simeq 0.01\,{\rm Mpc}^{-1}` the response is scale dependent
     and it is not the whole of it. The inputs broadcast and ``z``'s shape comes last; 1 where no history is found.
+
+    ``n_grid``: the solver's grid ``(n_early, n_late)``; default the fine one, ``(N_EARLY, N_LATE)``. On
+    :data:`GATE_GRID`, the grid of :func:`stable`, the ratios differ from the fine grid's by 2e-5 to 2e-4, smoothly
+    in the parameters (the grid is fixed in ln a), at 13 times fewer sequential steps: as good a divisor, and what a
+    sampler on a GPU can afford (0.7 s a batch on the fine grid whatever the batch, 2026-12-18). A file is read
+    with the grid it was fitted with: the two are two growth models of an emulator (``emulators.cosmology.MODIFIED_GROWTH``).
     """
-    s = _run(lnM2_0, alpha_K=alpha_K, eta=-np.log1p(np.asarray(z, dtype='f8')), with_growth=True, **cosmo)
+    n_grid = (N_EARLY, N_LATE) if n_grid is None else tuple(int(n) for n in n_grid)
+    s = _run(lnM2_0, alpha_K=alpha_K, eta=-np.log1p(np.asarray(z, dtype='f8')), with_growth=True, n_grid=n_grid, **cosmo)
     return s['growth_D'], s['growth_f']
 
 
