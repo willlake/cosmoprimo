@@ -30,6 +30,7 @@ other background the Planck mass runs, by an amount that grows with :math:`|3 (1
 What is here, the twin of ``cosmoprimo.emulators.sbss`` for this model:
 
 - :func:`solve`: the history at any :math:`\ln a`;
+- :func:`growth`: the closed-form growth relative to GR, :math:`(D / D_{\rm GR}, f / f_{\rm GR})`: an emulator's divisor.
 - :func:`alphas`: :math:`(\alpha_B, \alpha_M, \alpha_T, \alpha_B', M_\ast^2)` in the order of
   ``cosmoprimo.emulators.mochiclass.alphas_hill_valley``;
 - :func:`alphas_table`: the table mochi_class takes as ``gravity_model = external_alphas``
@@ -69,7 +70,7 @@ from jax import lax
 from cosmoprimo.jax import use_jax
 from .mochiclass import background, T_NCDM_DEFAULT, QS_K_POLE_MAX, XNOW, EFT_FINITE_KEYS, _H0_OVER_H, _COSMO_KEYS
 
-__all__ = ['stable', 'solve', 'alphas', 'alphas_table', 'eft_finite_coefficients', 'eft_interpolators', 'default_grid', 'table_grid',
+__all__ = ['stable', 'solve', 'growth', 'alphas', 'alphas_table', 'eft_finite_coefficients', 'eft_interpolators', 'default_grid', 'table_grid',
            'A_START', 'U_CLIP', 'ALPHA_B_MAX', 'ALPHA_K_DEFAULT', 'XNOW']
 
 #: The (constant) kineticity, the model's one fixed constant: (alpha_K + 6 alpha_M^2) c_s^2 = alpha_K Omega_DE.
@@ -97,6 +98,10 @@ MISS_MAX = 1e-8
 #: much away from it. 1.98 since 2026-12-17 (was 1.9): the spectra are smooth up to 1.995 on nine backgrounds (the
 #: code refuses at 2.005), and the lower prior edge lnM2_0 = -0.45 has 1.958 at the worst corner of the production box.
 ALPHA_B_MAX = 1.98
+#: Where the closed-form growth (:func:`growth`) starts, with the model and GR equal: a = 1e-3. Later is not early
+#: enough at the corner of the box where dark energy is a few percent of the density at recombination (started at
+#: z = 244 the ratio is off by up to 3.4% there; 7499 points of the production box, 2026-12-17).
+A_GROWTH = 1e-3
 #: |u| is clipped at this value inside exp(-u), so that a trial history of the secant search, which grows by 3000
 #: backward, stays finite; a history whose |u| reaches it is not a solution and counts as not found.
 U_CLIP = 2.
@@ -176,7 +181,7 @@ def _hermite(grid, y, dy, N):
     return h00 * y[i] + h10 * dn * dy[i] + h01 * y[i + 1] + h11 * dn * dy[i + 1]
 
 
-def _solve_one(b, alpha_K, h, omega_b, omega_cdm, w0, wa, m_ncdm, N_ur, omega_ncdm, Omega_smg, eta, grid, deg_ncdm, T_ncdm, T_cmb, with_eft):
+def _solve_one(b, alpha_K, h, omega_b, omega_cdm, w0, wa, m_ncdm, N_ur, omega_ncdm, Omega_smg, eta, grid, deg_ncdm, T_ncdm, T_cmb, with_eft, with_growth=False):
     """One model: the secant search on alpha_M today, then the history on ``eta`` (a static numpy grid)."""
     cosmo = dict(h=h, omega_b=omega_b, omega_cdm=omega_cdm, w0=w0, wa=wa, m_ncdm=m_ncdm, N_ur=N_ur, omega_ncdm=omega_ncdm, Omega_smg=Omega_smg,
                  deg_ncdm=deg_ncdm, T_ncdm=T_ncdm, T_cmb=T_cmb)
@@ -234,23 +239,68 @@ def _solve_one(b, alpha_K, h, omega_b, omega_cdm, w0, wa, m_ncdm, N_ur, omega_nc
         mu2 = -3. * (aB * (ce['xi'] * se - 1.5 * ce['dp']) + ce['xi'] * cs2num)
         aH = jnp.exp(jnp.asarray(N)) * jnp.sqrt(ce['E2']) * _H0_OVER_H
         toret.update(h1=jnp.exp(-ue), D0=aH**2 * mu2, N3=cs2num, N5=cs2num, mu2=mu2, aH=aH, E2=ce['E2'])
+    if with_growth:
+        toret.update(zip(('growth_D', 'growth_f'), _growth(u, s, cn, cm, hs, grid, eta, toret['history'])))
     return toret
 
 
+def _growth(u, s, cn, cm, hs, grid, eta, history):
+    r"""The closed-form growth relative to GR at ``eta``: :math:`D'' + (2 + H'/H) D' = \tfrac32 \Omega_m \mu D` with
+    :math:`\mu = 1 / M_\ast^2` (no slip in the quasi-static limit: one coupling at every scale) against the same equation
+    with :math:`\mu = 1`, RK4 forward over the solver's grid from :data:`A_GROWTH` (where the two start equal).
+    Returns :math:`(D / D_{\rm GR}, f / f_{\rm GR})`; 1 before that and where no history was found."""
+    i0 = int(np.searchsorted(grid, np.log(A_GROWTH)))
+    late = grid[i0:]
+    um = _hermite(grid, u, s, 0.5 * (late[1:] + late[:-1]))
+
+    def coefficients(c, uu):
+        # the clustering matter from R = 3 Omega_m + 4 Omega_r and Omega_m + Omega_r = 1 - Omega_DE
+        return 2. + c['xi'], 1.5 * (4. * (1. - c['Ode']) - c['R']), jnp.exp(-uu)
+
+    nodes = coefficients({name: value[i0:] for name, value in cn.items()}, u[i0:])
+    mids = coefficients({name: value[i0:] for name, value in cm.items()}, um)
+
+    def step(carry, x):
+        (a0, b0, m0), (a1, b1, m1), (a2, b2, m2), dn = x
+
+        def rk4(D, y, mu0, mu1, mu2):
+            k1D, k1y = y, -a0 * y + b0 * mu0 * D
+            k2D, k2y = y + 0.5 * dn * k1y, -a1 * (y + 0.5 * dn * k1y) + b1 * mu1 * (D + 0.5 * dn * k1D)
+            k3D, k3y = y + 0.5 * dn * k2y, -a1 * (y + 0.5 * dn * k2y) + b1 * mu1 * (D + 0.5 * dn * k2D)
+            k4D, k4y = y + dn * k3y, -a2 * (y + dn * k3y) + b2 * mu2 * (D + dn * k3D)
+            return D + dn / 6. * (k1D + 2. * k2D + 2. * k3D + k4D), y + dn / 6. * (k1y + 2. * k2y + 2. * k3y + k4y)
+
+        Dm, ym = rk4(carry[0], carry[1], m0, m1, m2)
+        Dg, yg = rk4(carry[2], carry[3], 1., 1., 1.)
+        return (Dm, ym, Dg, yg), (jnp.log(Dm / Dg), ym / Dm, yg / Dg)
+
+    one = 1. + 0. * u[0]
+    _, (lnratio, fm, fg) = lax.scan(step, (one, one, one, one), (tuple(value[:-1] for value in nodes), mids, tuple(value[1:] for value in nodes), hs[i0:]))
+    lnratio = jnp.concatenate([jnp.atleast_1d(0. * one), lnratio])
+    fm, fg = jnp.concatenate([jnp.atleast_1d(one), fm]), jnp.concatenate([jnp.atleast_1d(one), fg])
+    N = np.where(eta >= late[0], eta, late[0])
+    i = np.clip(np.searchsorted(late, N, side='right') - 1, 0, late.size - 2)
+    t = (N - late[i]) / (late[i + 1] - late[i])
+    rate = fm / fg
+    ratio_D = jnp.exp(_hermite(late, lnratio, fm - fg, N))
+    ratio_f = (1. - t) * rate[i] + t * rate[i + 1]
+    return jnp.where(history, ratio_D, 1.), jnp.where(history, ratio_f, 1.)
+
+
 @functools.lru_cache(maxsize=None)
-def _compiled(eta_key, with_omega_ncdm, with_Omega_smg, deg_ncdm, T_ncdm, T_cmb, with_eft, n_grid):
+def _compiled(eta_key, with_omega_ncdm, with_Omega_smg, deg_ncdm, T_ncdm, T_cmb, with_eft, n_grid, with_growth=False):
     """The solver of a batch of models, compiled once per configuration and output grid."""
     grid = default_grid(*n_grid)
     eta = None if eta_key is None else np.frombuffer(eta_key, dtype='f8')
 
     def one(b, alpha_K, h, omega_b, omega_cdm, w0, wa, m_ncdm, N_ur, omega_ncdm, Omega_smg):
         return _solve_one(b, alpha_K, h, omega_b, omega_cdm, w0, wa, m_ncdm, N_ur, omega_ncdm if with_omega_ncdm else None,
-                          Omega_smg if with_Omega_smg else None, eta, grid, deg_ncdm, T_ncdm, T_cmb, with_eft)
+                          Omega_smg if with_Omega_smg else None, eta, grid, deg_ncdm, T_ncdm, T_cmb, with_eft, with_growth)
 
     return jax.jit(jax.vmap(one))
 
 
-def _run(lnM2_0, alpha_K=None, eta=None, with_eft=False, chunk=CHUNK, n_grid=(N_EARLY, N_LATE), **cosmo):
+def _run(lnM2_0, alpha_K=None, eta=None, with_eft=False, with_growth=False, chunk=CHUNK, n_grid=(N_EARLY, N_LATE), **cosmo):
     """Broadcast the inputs, solve, and give the outputs the broadcast shape (plus eta's)."""
     bad = set(cosmo) - set(_COSMO_KEYS)
     if bad:
@@ -270,7 +320,7 @@ def _run(lnM2_0, alpha_K=None, eta=None, with_eft=False, chunk=CHUNK, n_grid=(N_
         args = jnp.broadcast_arrays(*(jnp.asarray(arg, dtype='f8') for arg in args))
         shape = args[0].shape
         grid = default_grid(*n_grid)
-        fun = lambda *a: _solve_one(*a[:9], a[9] if with_omega_ncdm else None, a[10] if with_Omega_smg else None, eta, grid, *static, with_eft)   # noqa: E731
+        fun = lambda *a: _solve_one(*a[:9], a[9] if with_omega_ncdm else None, a[10] if with_Omega_smg else None, eta, grid, *static, with_eft, with_growth)   # noqa: E731
         for _ in shape:
             fun = jax.vmap(fun)
         out = fun(*args)
@@ -278,7 +328,7 @@ def _run(lnM2_0, alpha_K=None, eta=None, with_eft=False, chunk=CHUNK, n_grid=(N_
         args = np.broadcast_arrays(*(np.asarray(arg, dtype='f8') for arg in args))
         shape = args[0].shape
         args = [arg.ravel() for arg in args]
-        fun = _compiled(None if eta is None else eta.tobytes(), with_omega_ncdm, with_Omega_smg, *static, with_eft, tuple(int(n) for n in n_grid))
+        fun = _compiled(None if eta is None else eta.tobytes(), with_omega_ncdm, with_Omega_smg, *static, with_eft, tuple(int(n) for n in n_grid), bool(with_growth))
         size = args[0].size
         pieces = []
         for start in range(0, size, chunk):
@@ -337,6 +387,23 @@ def stable(lnM2_0, alpha_K=ALPHA_K_DEFAULT, **cosmo):
     s = _run(lnM2_0, alpha_K=alpha_K, n_grid=GATE_GRID, **cosmo)
     xnp = jnp if use_jax(*s.values(), tracer_only=True) else np
     return s['history'] & (xnp.asarray(alpha_K) > 0.) & (s['min_alpha_cs2'] > 0.) & (s['max_alpha_B'] < ALPHA_B_MAX)
+
+
+def growth(z, lnM2_0, alpha_K=ALPHA_K_DEFAULT, **cosmo):
+    r"""
+    The closed-form linear growth of the model relative to GR on the same background, at the redshifts ``z`` (a fixed
+    numpy grid): :math:`(D / D_{\rm GR}, f / f_{\rm GR})`, from the growth equation with
+    :math:`G_{\rm eff} / G = 1 / M_\ast^2(a)`. No Boltzmann code; traces under ``jax.jit`` / ``jax.vmap`` in the model
+    and background parameters.
+
+    What it is for: a divisor. Against mochi_class over the production box (7499 points, 2026-12-17) it reproduces
+    :math:`P_{\rm lin} / P_{\rm GR}` at :math:`k \geq 0.02\,{\rm Mpc}^{-1}` to 0.02% at the median and 0.07% at the 95th
+    percentile, and :math:`f \sigma_8` to 0.01% and 0.05%, where the modification itself is 4.5% and 18%; an emulator
+    that divides by it fits that remainder. Below :math:`k \simeq 0.01\,{\rm Mpc}^{-1}` the response is scale dependent
+    and it is not the whole of it. The inputs broadcast and ``z``'s shape comes last; 1 where no history is found.
+    """
+    s = _run(lnM2_0, alpha_K=alpha_K, eta=-np.log1p(np.asarray(z, dtype='f8')), with_growth=True, **cosmo)
+    return s['growth_D'], s['growth_f']
 
 
 def alphas(a, lnM2_0, alpha_K=ALPHA_K_DEFAULT, **cosmo):

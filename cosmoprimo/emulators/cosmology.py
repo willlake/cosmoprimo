@@ -105,9 +105,70 @@ def _guard(values):
     return np_.where(np_.isfinite(values) & (values != 0.), values, 1.)
 
 
-def _growth_factor_sq(background, of):
+def _noslip_endpoint_growth(z, cosmo, lnM2_0=0., alpha_K=None):
+    """:func:`cosmoprimo.emulators.noslip_endpoint.growth` at the background of *cosmo* (anything that gives the
+    cosmological parameters by name: a cosmology, an engine); the massive neutrinos as one species of their total mass."""
+    from . import noslip_endpoint as nse
+    h = cosmo['h']
+    return nse.growth(z, lnM2_0, alpha_K=nse.ALPHA_K_DEFAULT if alpha_K is None else alpha_K, h=h, omega_b=cosmo['Omega_b'] * h**2,
+                      omega_cdm=cosmo['Omega_cdm'] * h**2, w0=cosmo['w0_fld'], wa=cosmo['wa_fld'], N_ur=cosmo['N_ur'],
+                      m_ncdm=jnp.sum(jnp.atleast_1d(jnp.asarray(cosmo['m_ncdm'], dtype='f8'))), T_cmb=float(cosmo['T_cmb']))
+
+
+#: The closed-form growth of a modified-gravity model relative to GR on the same background, by name:
+#: ``(function(z, cosmo, **model parameters) -> (D / D_GR, f / f_GR), the model parameters read at each point)``.
+#: The ``growth`` option of :class:`FourierEmulator` multiplies the analytic GR growth of the divisor by it, so that
+#: the interpolant is left with what the model's own growth does not carry.
+MODIFIED_GROWTH = {'noslip_endpoint': (_noslip_endpoint_growth, ('lnM2_0',))}
+#: The redshifts a modified growth is tabulated at, once a point: uniform in ln(1 + z) up to z = 30 (1 beyond). It is
+#: read linearly between them, at training and at prediction alike.
+_MODIFIED_GROWTH_Z = np.expm1(np.linspace(0., np.log(31.), 384))
+
+
+def _growth_spec(growth):
+    """The ``growth`` option in its stored form: None, or the JSON of ``{'model': name, parameter: value, ...}`` (the
+    values of the model's parameters wherever a point does not carry them). Accepts that, a dict, or a bare name."""
+    import json
+    if growth is None or growth is False:
+        return None
+    if isinstance(growth, str):
+        growth = json.loads(growth) if growth.lstrip().startswith('{') else {'model': growth}
+    growth = dict(growth)
+    model = str(growth.pop('model'))
+    if model not in MODIFIED_GROWTH:
+        raise ValueError(f'growth model {model!r} is not one of {sorted(MODIFIED_GROWTH)}')
+    return json.dumps({'model': model, **{str(name): float(value) for name, value in growth.items()}}, sort_keys=True)
+
+
+def _modified_growth(growth, cosmo, get):
+    """``z -> (D / D_GR, f / f_GR)`` of the ``growth`` option at one point, or None without the option. *cosmo* gives
+    the background parameters by name; ``get(name, default)`` the model's own parameters there (*default* is the
+    option's value, None if it has none)."""
+    import json
+    if growth is None:
+        return None
+    spec = json.loads(growth)
+    function, names = MODIFIED_GROWTH[spec.pop('model')]
+    model = dict(spec)
+    for name in names:
+        model[name] = get(name, spec.get(name, None))
+        if model[name] is None:
+            raise ValueError(f'growth: {name} is neither a parameter of the emulator nor given in the option')
+    ratio_D, ratio_f = function(_MODIFIED_GROWTH_Z, cosmo, **model)
+    grid = np.log1p(_MODIFIED_GROWTH_Z)
+
+    def ratios(z):
+        x = jnp.log1p(jnp.asarray(z, dtype='f8'))
+        return jnp.interp(x, grid, jnp.asarray(ratio_D)), jnp.interp(x, grid, jnp.asarray(ratio_f))
+
+    return ratios
+
+
+def _growth_factor_sq(background, of, modified=None):
     r"""The growth a spectrum between these legs carries, as a callable of z: one :math:`D(z)` per
     leg, times :math:`f(z)` for each leg that is a velocity divergence.
+
+    *modified*: ``z -> (D / D_GR, f / f_GR)`` (:func:`_modified_growth`), multiplied in the same way.
 
     :math:`P_{\delta\delta} \propto D^2`, :math:`P_{\delta\theta} \propto f D^2` and
     :math:`P_{\theta\theta} \propto f^2 D^2` -- so the divisor is read off the spectrum's own legs
@@ -134,6 +195,11 @@ def _growth_factor_sq(background, of):
         factor = jnp.asarray(background.growth_factor(z, znorm=0.)) ** 2
         if nrate:
             factor = factor * jnp.asarray(background.growth_rate(z)) ** nrate
+        if modified is not None:
+            ratio_D, ratio_f = modified(z)
+            factor = factor * ratio_D ** 2
+            if nrate:
+                factor = factor * ratio_f ** nrate
         return _guard(factor)
 
     return growth_factor_sq
@@ -1444,6 +1510,14 @@ class FourierEmulator(SectionEmulator):
         GR the scalar field's own clustering leaves 1.2% at k < 0.03 (DESI-DR2-MG CosmoPolyEmu,
         2026-11-04). Nothing at prediction depends on it: the divisor is built at the point's own
         ``w0``, ``wa`` either way.
+    growth : str, dict, default=None
+        With ``analytic``, also divide by the closed-form growth of a modified-gravity model relative to GR
+        (:data:`MODIFIED_GROWTH`): a name, or ``{'model': name, parameter: value, ...}`` with the values of the model's
+        parameters wherever a point does not carry them (a fixed constant; a coefficient that is not on the grid).
+        For ``'noslip_endpoint'`` (:func:`cosmoprimo.emulators.noslip_endpoint.growth`) the growth equation with
+        :math:`G_{\rm eff} / G = 1 / M_\ast^2(a)` carries the modification at :math:`k \geq 0.02\,{\rm Mpc}^{-1}` to
+        0.02% at the median over the production box, where the modification itself is 4.5% (2026-12-17): the
+        interpolant is left with that remainder. None: the GR growth alone, and files written without the option.
     """
     section = 'fourier'
     #: 3: the growth divisor counts the velocity legs (see :func:`_growth_factor_sq`), and the
@@ -1454,12 +1528,14 @@ class FourierEmulator(SectionEmulator):
     #: files written before the option read back with the behaviour they were trained with
     exact_dark_energy = True
     dilate_kmax = None
+    growth = None
 
     def __init__(self, cosmo, space, k=None, z=None, of=('delta_m',), non_linear=False,
                  analytic=True, tilt=True, dilate=False, dilate_kmax=None, exact_dark_energy=True,
-                 **options):
+                 growth=None, **options):
         self.analytic = bool(analytic)
         self.exact_dark_energy = bool(exact_dark_energy)
+        self.growth = _growth_spec(growth) if self.analytic else None
         self.tilt = bool(tilt) and not non_linear
         self.dilate = bool(dilate) and not non_linear
         self.k = np.asarray(k, dtype='f8') if k is not None else np.logspace(-4., 1., 512)
@@ -1573,7 +1649,12 @@ class FourierEmulator(SectionEmulator):
         # either way (measured: 1.65e-3 against 1.61e-3), and once the dilation takes h off it
         # that leftover is 6.5% against 2.2e-3.
         background = self.analytic_background(params)
-        return {name: factor * _growth_factor_sq(background, of)(self.z)[None, :]
+        modified = None
+        if self.growth is not None:
+            # the model's own growth, at the node's cosmology (the clone `analytic_background` is built on)
+            user = self.from_training(dict(params))
+            modified = _modified_growth(self.growth, self.clone(user, engine=BaseEngine), user.get)
+        return {name: factor * _growth_factor_sq(background, of, modified=modified)(self.z)[None, :]
                 for name, of in self.names.items()}
 
     def dilation(self, params):
@@ -1596,7 +1677,9 @@ class FourierEmulator(SectionEmulator):
         return {**super().section_options(), 'k': self.k, 'z': self.z, 'of': self.of,
                 'non_linear': self.non_linear, 'analytic': self.analytic, 'tilt': self.tilt,
                 'dilate': self.dilate, 'dilate_kmax': self.dilate_kmax,
-                'exact_dark_energy': self.exact_dark_energy}
+                'exact_dark_energy': self.exact_dark_energy,
+                # only when set: a file written without the option keeps the options it had
+                **({} if self.growth is None else {'growth': self.growth})}
 
     def section_class(self, source, prefix=''):
         from cosmoprimo.cosmology import BaseSection, DefaultBackground
@@ -1617,7 +1700,7 @@ class FourierEmulator(SectionEmulator):
                 # written in whichever of the two the caller has, whatever the emulator was
                 # trained in.
                 self._rsigma8 = _rsigma8(engine)
-                self._background, self._growth = None, {}
+                self._background, self._growth, self._modified = None, {}, None
                 # interpolators already built for this cosmology, see `pk_interpolator`
                 self._interpolator = {}
 
@@ -1674,7 +1757,15 @@ class FourierEmulator(SectionEmulator):
                         # off the engine itself rather than off a clone: this is the cosmology
                         # being served, and the same function the training divisor came from
                         self._background = DefaultBackground(self._engine)
-                    self._growth[name] = _growth_factor_sq(self._background, names[name])
+                    if emulator.growth is not None and self._modified is None:
+                        # the same function of the same parameters as the training divisor (`scaling`)
+                        def get(parameter, default=None):
+                            try:
+                                return self._engine[parameter]
+                            except Exception:
+                                return default
+                        self._modified = _modified_growth(emulator.growth, self._engine, get)
+                    self._growth[name] = _growth_factor_sq(self._background, names[name], modified=self._modified)
                 growth_factor_sq = self._growth[name]
                 # divided out here and handed back as the callable: the same array on the same
                 # nodes, so the spectrum is returned exactly at a training redshift and
