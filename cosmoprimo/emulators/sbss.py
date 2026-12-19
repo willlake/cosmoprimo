@@ -93,6 +93,29 @@ N_EARLY, N_LATE, A_SPLIT = 192, 832, 1e-3
 #: halved ``N_BISECT`` times and refined by ``N_FALSI`` false-position (Illinois) steps.
 BRACKET_STEPS = np.array([-31., -15., -7., -3., -1., 0., 1., 3., 7., 15., 31., 63., 127., 255., 511.])
 N_BISECT, N_FALSI = 8, 12
+#: The same refinement with the histories solved together (2026-12-18): ``SHOOT_ROUNDS`` rounds of ``SHOOT_TRIALS``
+#: histories evenly spaced inside the bracket, each round cutting it by ``SHOOT_TRIALS + 1``, then ``SHOOT_FALSI``
+#: false-position steps. The root is the same (to 1e-11 in the amplitude's log), found with 5 integrations in a
+#: row in place of 20: on a GPU the time of a solve is its number of sequential steps, whatever the batch (0.84 s
+#: for 22 integrations of 1024 steps on an A100), so this is what a chain wants there; on a CPU it is ten times the
+#: work. Which one: :func:`shoot_mode`.
+SHOOT_TRIALS, SHOOT_ROUNDS, SHOOT_FALSI = 63, 3, 2
+
+
+def shoot_mode():
+    """How the shooting refines its bracket: ``('sequential',)`` or ``('parallel', trials, rounds, falsi steps)``.
+    ``COSMOPRIMO_SBSS_SHOOT`` in the environment: ``sequential``, ``parallel`` or ``parallel:TRIALS:ROUNDS:FALSI``;
+    unset, parallel on a GPU and sequential elsewhere."""
+    import os
+    value = os.environ.get('COSMOPRIMO_SBSS_SHOOT', '').strip().lower()
+    if not value:
+        value = 'parallel' if jax.default_backend() in ('gpu', 'cuda') else 'sequential'
+    if value == 'sequential':
+        return ('sequential',)
+    name, *numbers = value.split(':')
+    if name != 'parallel' or len(numbers) not in (0, 3):
+        raise ValueError('COSMOPRIMO_SBSS_SHOOT: sequential, parallel or parallel:TRIALS:ROUNDS:FALSI, not {!r}'.format(value))
+    return ('parallel',) + (tuple(int(number) for number in numbers) if numbers else (SHOOT_TRIALS, SHOOT_ROUNDS, SHOOT_FALSI))
 
 _COSMO_KEYS = ('h', 'omega_b', 'omega_cdm', 'm_ncdm', 'deg_ncdm', 'T_ncdm', 'N_ur', 'T_cmb', 'omega_ncdm')
 _COSMO_DEFAULTS = dict(h=0.6736, omega_b=0.02237, omega_cdm=0.12, m_ncdm=0.06, deg_ncdm=1., T_ncdm=T_NCDM_DEFAULT,
@@ -145,9 +168,31 @@ def f_of_tf(n, tf):
     return lo + tf * (hi - lo)
 
 
-def default_grid(n_early=N_EARLY, n_late=N_LATE, a_split=A_SPLIT):
+def grid_size():
+    """``(steps before A_SPLIT, steps after)`` of the integration grid: ``(N_EARLY, N_LATE)``, or
+    ``COSMOPRIMO_SBSS_GRID=EARLY:LATE`` in the environment. The default grid is converged to 4e-10 (the growth and
+    distance scales against a grid twice as fine, 1e-10 the acoustic angle); ``96:416`` is within 6e-9 of it and
+    ``64:256`` within 5e-8 (2e-9 and 2e-8 the angle) over the region of the emulators, at half and a third of the
+    sequential steps: for a chain on a GPU, where an emulator's divisor has to be the training's to much better
+    than the fit's accuracy and no more. Nodes are evaluated, and regions laid out, on the default."""
+    import os
+    value = os.environ.get('COSMOPRIMO_SBSS_GRID', '').strip()
+    if not value:
+        return (N_EARLY, N_LATE)
+    try:
+        early, late = (int(number) for number in value.split(':'))
+    except ValueError:
+        raise ValueError('COSMOPRIMO_SBSS_GRID: EARLY:LATE (two numbers of steps), not {!r}'.format(value)) from None
+    if early < 8 or late < 8:
+        raise ValueError('COSMOPRIMO_SBSS_GRID: at least 8 steps on each side, not {!r}'.format(value))
+    return (early, late)
+
+
+def default_grid(n_early=None, n_late=None, a_split=A_SPLIT):
     """The integration grid in ln a: ``n_early`` uniform steps from :data:`A_INI` to ``a_split`` (the scaling
     solutions: smooth), then ``n_late`` to today."""
+    early, late = grid_size()
+    n_early, n_late = (early if n_early is None else n_early), (late if n_late is None else n_late)
     return np.concatenate([np.linspace(np.log(A_INI), np.log(a_split), n_early + 1)[:-1], np.linspace(np.log(a_split), 0., n_late + 1)])
 
 
@@ -287,7 +332,7 @@ def _omega_de_today(lnA, n, r, u_ref, f, mc, grid):
     return Ode, alive & jnp.isfinite(Ode)
 
 
-def _shoot(n, r, u_ref, f, mc, grid):
+def _shoot(n, r, u_ref, f, mc, grid, mode=('sequential',)):
     """ln Omega_de(A_INI) for which the dark energy closes the budget today. A history that cannot be
     followed counts as too much dark energy, as in mochi_class."""
     Om_r, Om_m, pref, M = mc
@@ -325,7 +370,23 @@ def _shoot(n, r, u_ref, f, mc, grid):
         neg = fm < 0.
         return (jnp.where(neg, mid, lo), jnp.where(neg, fm, flo), jnp.where(neg, hi, mid), jnp.where(neg, fhi, fm)), None
 
-    (lo, flo, hi, fhi), _ = lax.scan(bisect, (lo, flo, hi, fhi), None, length=N_BISECT)
+    def together(carry, _):
+        # every trial of a round at once; the bracket kept is the first change of sign from below, which is the one
+        # the halvings reach when the bracket holds a single root
+        lo, flo, hi, fhi = carry
+        trials = lo + (hi - lo) * jnp.arange(1, mode[1] + 1) / (mode[1] + 1.)
+        values = jax.vmap(F)(trials)
+        points_all = jnp.concatenate([lo[None], trials, hi[None]])
+        values_all = jnp.concatenate([flo[None], values, fhi[None]])
+        j = jnp.argmax(values_all[1:] >= 0.)       # the first trial (or the upper end) that is not below the target
+        return (points_all[j], values_all[j], points_all[j + 1], values_all[j + 1]), None
+
+    if mode[0] == 'parallel':
+        (lo, flo, hi, fhi), _ = lax.scan(together, (lo, flo, hi, fhi), None, length=mode[2])
+        n_falsi = mode[3]
+    else:
+        (lo, flo, hi, fhi), _ = lax.scan(bisect, (lo, flo, hi, fhi), None, length=N_BISECT)
+        n_falsi = N_FALSI
 
     def falsi(carry, _):
         # Illinois: the end kept twice running has its value halved
@@ -338,7 +399,7 @@ def _shoot(n, r, u_ref, f, mc, grid):
         fhi2 = jnp.where(neg, jnp.where(side == 1, 0.5 * fhi, fhi), fc)
         return (jnp.where(neg, c, lo), flo2, jnp.where(neg, hi, c), fhi2, jnp.where(neg, 1, -1), c), None
 
-    (lo, flo, hi, fhi, side, lnA), _ = lax.scan(falsi, (lo, flo, hi, fhi, jnp.asarray(0), 0.5 * (lo + hi)), None, length=N_FALSI)
+    (lo, flo, hi, fhi, side, lnA), _ = lax.scan(falsi, (lo, flo, hi, fhi, jnp.asarray(0), 0.5 * (lo + hi)), None, length=n_falsi)
     return lnA, feasible & bracketed, target, guess
 
 
@@ -378,12 +439,12 @@ def _hermite(grid, ys, dys, N):
 
 
 def _solve_one(n, r, u_ref, f, h, omega_b, omega_cdm, m_ncdm, N_ur, omega_ncdm, eta, grid, deg_ncdm, T_ncdm, T_cmb,
-               zq=None, nquad=0, zgrowth=None, kgrowth=K_GROWTH):
+               zq=None, nquad=0, zgrowth=None, kgrowth=K_GROWTH, shoot=('sequential',)):
     """One model: the amplitude, the history at the grid nodes, the summary the gate needs, the pivot and,
     with ``eta``, the outputs there; with ``zq`` (and ``nquad`` intervals), the comoving distance to that redshift;
     with ``zgrowth`` (a number), the growth of the quasi-static source at ``kgrowth`` and the expansion rate there."""
     mc = _matter_constants(h, omega_b, omega_cdm, m_ncdm, N_ur, omega_ncdm, deg_ncdm, T_ncdm, T_cmb)
-    lnA, bracketed, target, guess = _shoot(n, r, u_ref, f, mc, grid)
+    lnA, bracketed, target, guess = _shoot(n, r, u_ref, f, mc, grid, mode=shoot)
     _, alive, sgn, ys = _integrate(lnA, n, r, u_ref, f, mc, grid, stack=True)
     dys = jax.vmap(lambda N, y: _rhs(N, y, sgn, n, r, mc)[0])(grid, ys)
     nodes = jax.vmap(lambda N, y: _node(N, y, sgn, n, r, mc))(grid, ys)
@@ -476,15 +537,16 @@ def _solve_one(n, r, u_ref, f, h, omega_b, omega_cdm, m_ncdm, N_ur, omega_ncdm, 
 
 
 @functools.lru_cache(maxsize=None)
-def _compiled(with_eta, with_omega_ncdm, deg_ncdm, T_ncdm, T_cmb, nquad=0, zgrowth=None, kgrowth=K_GROWTH):
+def _compiled(with_eta, with_omega_ncdm, deg_ncdm, T_ncdm, T_cmb, nquad=0, zgrowth=None, kgrowth=K_GROWTH, shoot=('sequential',),
+              size=(N_EARLY, N_LATE)):
     """The solver of a batch of models, compiled once per configuration (``nquad``: with the distance to a redshift;
     ``zgrowth``: with the growth at that redshift)."""
-    grid = jnp.asarray(default_grid())
+    grid = jnp.asarray(default_grid(*size))
 
     def one(n, r, u_ref, f, h, omega_b, omega_cdm, m_ncdm, N_ur, omega_ncdm, zq, eta):
         return _solve_one(n, r, u_ref, f, h, omega_b, omega_cdm, m_ncdm, N_ur, omega_ncdm if with_omega_ncdm else None,
                           eta if with_eta else None, grid, deg_ncdm, T_ncdm, T_cmb, zq=zq if nquad else None, nquad=nquad,
-                          zgrowth=zgrowth, kgrowth=kgrowth)
+                          zgrowth=zgrowth, kgrowth=kgrowth, shoot=shoot)
 
     return jax.jit(jax.vmap(one, in_axes=(0,) * 11 + (None,)))
 
@@ -510,6 +572,7 @@ def _run(n, r, tu, tf=None, f_ini=None, eta=None, chunk=CHUNK, z=None, nquad=N_D
     args = [n, r, u_ref_of_tu(tu), f] + [cosmo[name] for name in _COSMO_ARRAYS] + [cosmo['omega_ncdm'] if with_omega_ncdm else 0.]
     args.append(0. if z is None else z)
     traced = use_jax(*args, tracer_only=True)
+    shoot = shoot_mode()
     if eta is not None:
         eta = np.asarray(eta, dtype='f8')
         eta_shape, eta = eta.shape, jnp.asarray(eta.ravel())
@@ -518,7 +581,7 @@ def _run(n, r, tu, tf=None, f_ini=None, eta=None, chunk=CHUNK, z=None, nquad=N_D
         shape = args[0].shape
         grid = jnp.asarray(default_grid())
         fun = lambda *a: _solve_one(*a[:9], a[9] if with_omega_ncdm else None, eta, grid, *static,   # noqa: E731
-                                    zq=a[10] if nquad else None, nquad=nquad, zgrowth=zgrowth, kgrowth=kgrowth)
+                                    zq=a[10] if nquad else None, nquad=nquad, zgrowth=zgrowth, kgrowth=kgrowth, shoot=shoot)
         for _ in shape:
             fun = jax.vmap(fun)
         out = fun(*args)
@@ -526,7 +589,7 @@ def _run(n, r, tu, tf=None, f_ini=None, eta=None, chunk=CHUNK, z=None, nquad=N_D
         args = np.broadcast_arrays(*(np.asarray(arg, dtype='f8') for arg in args))
         shape = args[0].shape
         args = [arg.ravel() for arg in args]
-        fun = _compiled(eta is not None, with_omega_ncdm, *static, nquad, zgrowth, kgrowth)
+        fun = _compiled(eta is not None, with_omega_ncdm, *static, nquad, zgrowth, kgrowth, shoot, grid_size())
         dummy = jnp.zeros(1) if eta is None else eta
         size = args[0].size
         pieces = []
