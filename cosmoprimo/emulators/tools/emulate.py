@@ -595,6 +595,11 @@ class Emulator(object):
             # it (measured upstream, 2026-12-06: ten LPT tables of 2400 nodes, 9 GB per rank, OOM-killed at 32 ranks on a 512 GB node).
             outputs = training.outputs(prefix=prefix, pop=True)
             inputs = all_inputs
+            # an emulator whose transform is cheaper for all nodes at once than node by node prepares it here
+            # (`prepare_nodes`, optional: a cosmology emulator with an expansion of its own solves its basis for every node)
+            prepare = getattr(emulator, 'prepare_nodes', None)
+            if prepare is not None:
+                prepare([{**fixed, **dict(zip(emulator.node_params, row))} for row in inputs])
             # transform after collection, node by node: the checkpoint holds physical outputs, so
             # changing what is divided out costs a refit, not another run of the Boltzmann code
             transformed = {}

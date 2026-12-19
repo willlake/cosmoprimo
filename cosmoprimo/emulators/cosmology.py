@@ -47,11 +47,13 @@ section). Then register it in ``_SECTIONS``. Nothing else in the package needs t
 """
 
 import functools
+import json
 
 import numpy as np
 
+from cosmoprimo import constants
 from cosmoprimo.cosmology import Cosmology, BaseEngine, DefaultBackground
-from cosmoprimo.jax import numpy as jnp, numpy_jax
+from cosmoprimo.jax import numpy as jnp, numpy_jax, use_jax
 
 # aliased: in this module `Emulator` is the user-facing entry point below,
 # which dispatches on `section`; this is the template it all derives from
@@ -169,6 +171,117 @@ def _modified_growth(growth, cosmo, get):
         return jnp.interp(x, grid, jnp.asarray(ratio_D)), jnp.interp(x, grid, jnp.asarray(ratio_f))
 
     return ratios
+
+
+class _TabulatedDarkEnergyBackground(DefaultBackground):
+    r"""The analytic background of a cosmology whose dark energy is given as a table in :math:`\ln a`: its density over
+    today's and its equation of state, in place of the w0wa fluid. Everything else is :class:`DefaultBackground`'s, so
+    :math:`E(z)`, the distances, the times and the (GR) growth follow from it. Linear interpolation in :math:`\ln a`;
+    before the table's first entry the density is held, where it no longer matters."""
+
+    def __init__(self, engine, eta, ln_rho, w):
+        super().__init__(engine)
+        self._de_eta, self._de_ln_rho, self._de_w = eta, ln_rho, w
+
+    def _de_at(self, z, values):
+        return self._np.interp(-self._np.log1p(z), self._de_eta, values)
+
+    def rho_de(self, z):
+        z = self._np.asarray(z, dtype='f8')
+        return self.Omega0_de * self._np.exp(self._de_at(z, self._de_ln_rho)) / (1. + z) ** 3 * constants.rho_crit_over_Msunph_per_Mpcph3
+
+    def _w_de(self, z):
+        return self._de_at(z, self._de_w)
+
+
+class _SBSSExpansion(object):
+    """The acoustic angle of Softly Broken Shift Symmetric gravity (:mod:`cosmoprimo.emulators.sbss`), whose expansion is
+    the scalar's own: the closed form of LCDM at the same ``h`` and densities times the ratio of the comoving distances
+    to last scattering, LCDM's over the model's (:func:`~cosmoprimo.emulators.sbss.acoustic_angle`). One solution of
+    the model's background a call (5 ms a model in a batch on a CPU, 0.08 s for one)."""
+    #: the model's inputs the angle reads, and those it reads when given
+    names, optional = ('n_sbss', 'r_sbss', 'tu_sbss'), ('tf_sbss',)
+    #: ln a of the dark energy's table (:meth:`table`): to z = 2000, where the scalar is below 1e-9 of the matter
+    #: inside the emulators' cut; 0.005 apart (linear interpolation of ln rho: 3e-6 at worst)
+    eta = np.linspace(-np.log(2001.), 0., 1537)
+
+    @staticmethod
+    def _inputs(model, radiation):
+        masses = radiation['m_ncdm']
+        if not use_jax(masses, tracer_only=True) and np.ptp(np.asarray(masses, dtype='f8')) > 0.:
+            raise ValueError('expansion sbss: the massive neutrinos must share one mass (degenerate species)')
+        kwargs = dict(m_ncdm=masses[0], deg_ncdm=float(len(masses)), N_ur=radiation['N_ur'], T_cmb=float(radiation['T_cmb']))
+        if 'tf_sbss' in model:
+            kwargs['tf'] = model['tf_sbss']
+        return (model['n_sbss'], model['r_sbss'], model['tu_sbss']), kwargs
+
+    @classmethod
+    def angle(cls, h, omega_b, omega_cdm, model, radiation, table=False):
+        """theta (not a hundred times it) at ``h``; arrays or tracers. With *table*, also the dark energy of the same
+        solution (:meth:`table`): ``(theta, table)``."""
+        from . import sbss
+        args, kwargs = cls._inputs(model, radiation)
+        out = sbss.acoustic_angle(*args, h=h, omega_b=omega_b, omega_cdm=omega_cdm, eta=cls.eta if table else None, **kwargs)
+        if table:
+            return out['theta'], {'eta': cls.eta, 'ln_rho_de': out['ln_rho_de'], 'w': out['w']}
+        return out['theta']
+
+    @classmethod
+    def table(cls, h, omega_b, omega_cdm, model, radiation):
+        """The dark energy of the model's background at ``h``: ``eta`` (ln a), ``ln_rho_de`` (the log of its density
+        over today's) and ``w``, for :class:`_TabulatedDarkEnergyBackground`."""
+        from . import sbss
+        args, kwargs = cls._inputs(model, radiation)
+        out = sbss.solve(*args, eta=cls.eta, h=h, omega_b=omega_b, omega_cdm=omega_cdm, **kwargs)
+        return {'eta': cls.eta, 'ln_rho_de': out['ln_rho_de'], 'w': out['w']}
+
+    @staticmethod
+    def background(engine, table):
+        """The analytic background of the model: :class:`DefaultBackground` with the scalar as its dark energy."""
+        return _TabulatedDarkEnergyBackground(engine, table['eta'], table['ln_rho_de'], table['w'])
+
+    @classmethod
+    def scales(cls, z, h, omega_b, omega_cdm, model, radiation):
+        """``(D, f, 1 / E, D_M)`` of the model at redshift ``z`` (one number), from one solution of its background
+        (:func:`~cosmoprimo.emulators.sbss.growth_scales`): the growth factor of matter under the model's quasi-static
+        source (it tends to ``a`` in the matter era) and its rate, the inverse expansion rate and the comoving distance
+        in Mpc / h. What an emulator of the one-loop spectra divides its four scalars by; arrays or tracers."""
+        from . import sbss
+        args, kwargs = cls._inputs(model, radiation)
+        out = sbss.growth_scales(*args, z, h=h, omega_b=omega_b, omega_cdm=omega_cdm, **kwargs)
+        return out['growth_D'], out['growth_f'], 1. / out['E_z'], out['distance'] * (constants.c / 1e3 / 100.)
+
+    @classmethod
+    def solve(cls, theta, omega_b, omega_cdm, model, radiation):
+        """The ``h`` of angle *theta*; concrete arrays (NaN where there is none)."""
+        from . import sbss
+        args, kwargs = cls._inputs(model, radiation)
+        return sbss.solve_acoustic_angle(theta, *args, omega_b=omega_b, omega_cdm=omega_cdm, **kwargs)[0]
+
+
+#: The acoustic angle of a model whose expansion is not that of a w0wa fluid, by name. The ``expansion`` option of the
+#: emulators (:class:`SectionEmulator`, :class:`CosmologyEmulator`) puts it in place of the closed form of
+#: :func:`~.analytic.theta_analytic` wherever the basis has ``theta_MC_100``.
+MODIFIED_EXPANSION = {'sbss': _SBSSExpansion}
+
+
+def _expansion_spec(expansion):
+    """The ``expansion`` option in its stored form: None, or the JSON of ``{'model': name, parameter: value, ...}`` (the
+    model's parameters that are not parameters of the emulator), so that it is saved with the emulator and hashed as it
+    stands."""
+    if expansion is None or expansion is False:
+        return None
+    if isinstance(expansion, str):
+        expansion = json.loads(expansion) if expansion.lstrip().startswith('{') else {'model': expansion}
+    expansion = dict(expansion)
+    model = str(expansion.pop('model'))
+    if model not in MODIFIED_EXPANSION:
+        raise ValueError(f'expansion model {model!r} is not one of {sorted(MODIFIED_EXPANSION)}')
+    known = MODIFIED_EXPANSION[model].names + MODIFIED_EXPANSION[model].optional
+    unknown = [name for name in expansion if name not in known]
+    if unknown:
+        raise ValueError(f'expansion {model}: {unknown} are not among its parameters {list(known)}')
+    return json.dumps({'model': model, **{str(name): float(value) for name, value in expansion.items()}}, sort_keys=True)
 
 
 def _growth_factor_sq(background, of, modified=None):
@@ -393,16 +506,35 @@ class SectionEmulator(_Emulator):
         relative rather than absolute error. A non-positive training value makes its node
         non-finite, so this is not for outputs that cross zero (a TE cross spectrum). Saved with
         the section; files written before the option read back as trained.
+    expansion : str, dict, default=None
+        For a cosmology whose expansion is not that of a w0wa fluid: the model whose own acoustic angle stands for
+        ``theta_MC_100`` in the basis (:data:`MODIFIED_EXPANSION`), a name or ``{'model': name, parameter: value, ...}``
+        with the values of the model's parameters that the emulator does not vary. ``'sbss'``
+        (:func:`cosmoprimo.emulators.sbss.acoustic_angle`): the closed form of LCDM times the ratio of the distances to
+        last scattering, from a solution of the model's background. The closed form alone would still be a relabelling
+        of ``h``, but not the angle the peaks sit at: nodes laid out on a slab of it would spread over the true angle
+        by as much as the model moves the distance (-5% to +3% over the box of the SBSS CMB emulators).
+        The analytic divisors follow (:meth:`analytic_background`): the distances, :math:`E(z)` and the times are
+        divided by the model's own, from the same solution (:class:`_TabulatedDarkEnergyBackground`), and the growth
+        by GR's on that background. With LCDM's in their place the polynomial would be left with the model's
+        D / D_LCDM, which over the box of the SBSS CMB emulators runs from 0.88 to 1.06 and is fitted to 1e-4 at the
+        median and 2e-3 at worst at total degree 10 on 4000 nodes: not enough for BAO.
+        What it costs: a solution of the background at every prediction (the angle of the point and its dark energy),
+        and at every node the ``h`` of its angle, by a root search (:meth:`from_training`; :meth:`prepare_nodes` does
+        them in one batch), and one more solution for its divisors.
+        None: the closed form, the w0wa background, and files written without the option.
     """
     section = None
 
     #: files written before the option read back with the behaviour they were trained with
     log = False
+    expansion = None
 
-    def __init__(self, cosmo, space, basis=None, log=False, **options):
+    def __init__(self, cosmo, space, basis=None, log=False, expansion=None, **options):
         self.cosmo = cosmo
         self.basis = _get_basis(basis)
         self.log = bool(log)
+        self.expansion = _expansion_spec(expansion)
         # analytic backgrounds already built, see `analytic_background`. A dict rather than one
         # entry, because the sections of a composite share it and each may ask at its own
         # parameters, and shared rather than per section because they all clone the same fiducial.
@@ -410,7 +542,7 @@ class SectionEmulator(_Emulator):
         super().__init__(self.compute, space, **options)
 
     # ── the basis ─────────────────────────────────────────────────────────────
-    def to_training(self, params):
+    def to_training(self, params, hint=True):
         r"""The user's parameters, read back in :attr:`basis` -- by the cosmology itself.
 
         :meth:`~cosmoprimo.cosmology.Cosmology._get_params` does the work, because the conversion
@@ -426,6 +558,12 @@ class SectionEmulator(_Emulator):
         ``theta_MC_100`` cancel: the box is built by mapping points through this, the nodes are
         evaluated by inverting it, and predictions enter through it again. It would only matter if
         a ``theta`` from somewhere else -- a published box, a chain -- were fed in.
+
+        With an :attr:`expansion` the angle is the model's (:data:`MODIFIED_EXPANSION`), and *hint* (default) keeps the
+        user's ``h`` beside it in what is returned: :meth:`from_training` then hands it back as it is, where it would
+        otherwise search for it, a solution of the model's background per step. A prediction passes through both, so
+        this is what keeps it at one solution. Nothing reads the extra entry but :meth:`from_training` (the fits take
+        their parameters by name); :meth:`training_space` maps without it.
         """
         params = _with_total_m_ncdm(params)
         if self.basis is None:
@@ -450,7 +588,12 @@ class SectionEmulator(_Emulator):
             # `_get_params` hands `m_ncdm` back as the masses, being a cosmology's converter
             params = _with_total_m_ncdm(
                 Cosmology._get_params(dict(params), names, base=self.cosmo._input_params))
-        if theta:
+        if theta and self.expansion is not None:
+            h = params.pop('h')
+            params['theta_MC_100'] = 100. * self._expansion_angle(h, params)
+            if hint:
+                params['h'] = h
+        elif theta:
             params['theta_MC_100'] = 100. * theta_analytic(
                 params.pop('h'), params['omega_b'], params['omega_cdm'],
                 **self._theta_kwargs(params))
@@ -475,16 +618,165 @@ class SectionEmulator(_Emulator):
         given has to be the one :meth:`to_training` used, or the round trip is not the identity.
 
         Every other basis needs no inverse: its names are all ``clone`` inputs.
+
+        With an :attr:`expansion`: the ``h`` that :meth:`to_training` left beside the angle if it is there (a
+        prediction; also outside the trained box, where the angle has been clipped and ``h`` has not: the divisors are
+        then the point's own), else the root of the model's angle, searched once for a set of values and kept
+        (:meth:`prepare_nodes` for a whole node set). That search takes concrete values.
         """
         if self.basis is None or not any(name in params for name in ('theta_MC_100', 'w0pwa')):
             return params
         params = dict(params)
         if 'w0pwa' in params:
             params['wa_fld'] = params.pop('w0pwa') - params['w0_fld']
-        if 'theta_MC_100' in params:
+        if 'theta_MC_100' in params and self.expansion is not None:
+            theta = params.pop('theta_MC_100')
+            if 'h' not in params:
+                params['h'] = self._expansion_h(theta, params)
+        elif 'theta_MC_100' in params:
             params['h'] = solve_theta_analytic(params.pop('theta_MC_100'), params['omega_b'],
                                                params['omega_cdm'], **self._theta_kwargs(params))
         return params
+
+    # ── an expansion of its own (the `expansion` option) ──────────────────────
+    def _expansion_model(self, params):
+        """``(class, model parameters, radiation)`` of :attr:`expansion` at *params*: each of the model's parameters at the
+        sampled value where the space varies it, at the option's otherwise."""
+        spec = json.loads(self.expansion)
+        model = MODIFIED_EXPANSION[spec.pop('model')]
+        values = {}
+        for name in model.names + model.optional:
+            if name in params:
+                values[name] = params[name]
+            elif name in spec:
+                values[name] = spec[name]
+            elif name in model.names:
+                raise ValueError(f'expansion: {name} is neither a parameter of the emulator nor given in the option')
+        radiation = self._theta_kwargs(params)
+        return model, values, {name: radiation[name] for name in ('m_ncdm', 'N_ur', 'T_cmb')}
+
+    def _expansion_key(self, lead, params, values, radiation):
+        """The values an angle (or its inverse) depends on, as a dictionary key."""
+        return tuple(float(value) for value in [lead, params['omega_b'], params['omega_cdm'], *values.values(),
+                                                *np.atleast_1d(radiation['m_ncdm']), radiation['N_ur'], radiation['T_cmb']])
+
+    def _expansion_cache(self, kind):
+        # not saved and never part of the state: computed angles and roots (shared by the sections of a composite, which
+        # hold the composite's dictionary)
+        cache = self.__dict__.setdefault('_expansion_memo', {'angle': {}, 'h': {}})
+        return cache.setdefault(kind, {})
+
+    def _expansion_angle(self, h, params):
+        """The model's acoustic angle at ``h`` and *params* (the cosmology's names). Concrete values are looked up
+        first (:meth:`_prime_expansion`)."""
+        model, values, radiation = self._expansion_model(params)
+        if use_jax(h, *params.values(), tracer_only=True):
+            # a prediction under a trace: the dark energy of the same solution is kept for the analytic divisors of this
+            # point (:meth:`_expansion_table`), by the identity of its h, which `from_training` hands back as it is
+            theta, table = model.angle(h, params['omega_b'], params['omega_cdm'], values, radiation, table=True)
+            traced = self._expansion_cache('traced')
+            if len(traced) >= 16:
+                traced.clear()
+            traced[id(h)] = (h, table)
+            return theta
+        cache = self._expansion_cache('angle')
+        key = self._expansion_key(h, params, values, radiation)
+        if key not in cache:
+            if len(cache) > 400000:
+                cache.clear()
+            cache[key] = float(np.asarray(model.angle(float(h), float(params['omega_b']), float(params['omega_cdm']),
+                                                      {name: float(value) for name, value in values.items()}, radiation)))
+        return cache[key]
+
+    def _expansion_h(self, theta, params):
+        """The ``h`` whose angle is *theta* (a hundred times it, as the basis has it): looked up, else searched."""
+        model, values, radiation = self._expansion_model(params)
+        if use_jax(theta, *params.values(), tracer_only=True):
+            raise NotImplementedError('an emulator with an `expansion` cannot invert its acoustic angle under a trace: every step of '
+                                      'the search is a solution of the model\'s background. Predictions do not need it '
+                                      '(`to_training` keeps h beside the angle); this is a call of `from_training` on traced '
+                                      'training parameters without it.')
+        cache = self._expansion_cache('h')
+        key = self._expansion_key(theta, params, values, radiation)
+        if key not in cache:
+            cache[key] = float(np.asarray(model.solve(float(theta) / 100., float(params['omega_b']), float(params['omega_cdm']),
+                                                      {name: float(value) for name, value in values.items()}, radiation)))
+        return cache[key]
+
+    def _expansion_table(self, params):
+        """The dark energy of the model's background at *params* (the cosmology's names, ``h`` among them): the one
+        the angle's solution left (a traced prediction), else a solution of its own, kept for the last few points."""
+        model, values, radiation = self._expansion_model(params)
+        h = params['h']
+        if use_jax(h, *params.values(), tracer_only=True):
+            kept = self._expansion_cache('traced').get(id(h), None)
+            if kept is not None and kept[0] is h:
+                return model, kept[1]
+            return model, model.table(h, params['omega_b'], params['omega_cdm'], values, radiation)
+        cache = self._expansion_cache('table')
+        key = self._expansion_key(h, params, values, radiation)
+        if key not in cache:
+            if len(cache) >= 8:
+                cache.clear()
+            table = model.table(float(h), float(params['omega_b']), float(params['omega_cdm']),
+                                {name: float(value) for name, value in values.items()}, radiation)
+            cache[key] = {name: np.asarray(value) for name, value in table.items()}
+        return model, cache[key]
+
+    def _expansion_batch(self, kind, points):
+        """Fill the cache of angles (``kind='angle'``, *points* with ``h``) or of roots (``'h'``, *points* with
+        ``theta_MC_100``) for many points at once: one batched solution where each would take a call of its own."""
+        cache = self._expansion_cache(kind)
+        lead = {'angle': 'h', 'h': 'theta_MC_100'}[kind]
+        todo, keys, model = [], [], None
+        for point in points:
+            point = _with_total_m_ncdm(point)
+            if any(name not in point for name in (lead, 'omega_b', 'omega_cdm')):
+                continue
+            model, values, radiation = self._expansion_model(point)
+            key = self._expansion_key(point[lead], point, values, radiation)
+            if key not in cache:
+                keys.append(key)
+                todo.append((point[lead], point['omega_b'], point['omega_cdm'], values, radiation))
+        if not todo:
+            return 0
+        # the radiation content is that of the first point for all (it is the fiducial's unless the space varies it,
+        # and then each point is solved on its own, by the cache's miss)
+        radiation = todo[0][4]
+        same = [np.array_equal(np.atleast_1d(item[4]['m_ncdm']), np.atleast_1d(radiation['m_ncdm']))
+                and item[4]['N_ur'] == radiation['N_ur'] and item[4]['T_cmb'] == radiation['T_cmb'] for item in todo]
+        todo, keys = [item for item, ok in zip(todo, same) if ok], [key for key, ok in zip(keys, same) if ok]
+        lead_values, omega_b, omega_cdm = (np.array([float(item[index]) for item in todo]) for index in range(3))
+        values = {name: np.array([float(item[3][name]) for item in todo]) for name in todo[0][3]}
+        if kind == 'angle':
+            out = np.asarray(model.angle(lead_values, omega_b, omega_cdm, values, radiation))
+        else:
+            out = np.asarray(model.solve(lead_values / 100., omega_b, omega_cdm, values, radiation))
+        cache.update(zip(keys, (float(value) for value in out)))
+        return len(keys)
+
+    def _prime_expansion(self, size=100000, seed=42):
+        """The angles of the points :meth:`training_space` is about to map, in one batch: ``Space.map`` maps point by
+        point, and an angle is a solution of the model's background."""
+        if 'theta_MC_100' not in self._basis_names():
+            return
+        space = self.space
+        model = MODIFIED_EXPANSION[json.loads(self.expansion)['model']]
+        declared = [name for name in ('h', 'omega_b', 'omega_cdm') + model.names + model.optional if space.transforms.get(name)]
+        if declared:
+            raise ValueError(f'expansion: the space declares a transform for {declared}, which the acoustic angle reads in their own values')
+        drawn = ([dict(zip(space.params, row)) for row in space.samples] if space.samples is not None else space.draw(size=size, seed=seed))
+        self._expansion_batch('angle', [point for point in drawn if space.contains(point)])
+
+    def prepare_nodes(self, points):
+        """Called by :meth:`~.tools.emulate.Emulator.train` with every node (training parameters) before the
+        transforms: with an :attr:`expansion`, the ``h`` of all of them in one batched search (5 ms a model and a step,
+        where the transform of one node at a time would take 0.6 s each)."""
+        if self.expansion is None:
+            return
+        done = self._expansion_batch('h', points)
+        if done:
+            self.logger.info(f'expansion: h solved from the acoustic angle at {done} nodes')
 
     def _theta_kwargs(self, params):
         """What :func:`~.analytic.theta_analytic` needs besides the densities: the dark energy
@@ -594,8 +886,14 @@ class SectionEmulator(_Emulator):
         samples the nodes are posterior-shaped either way. It is worth reconsidering for a
         collocation grid, where the rotation is what orients the grid onto the posterior.
         """
-        space = self.space if self.basis is None else \
-            self.space.map(self.to_training, transforms=self.transforms())
+        if self.basis is None:
+            space = self.space
+        elif self.expansion is None:
+            space = self.space.map(self.to_training, transforms=self.transforms())
+        else:
+            # the angles in one batch first; mapped without the h that `to_training` keeps for a prediction
+            self._prime_expansion()
+            space = self.space.map(functools.partial(self.to_training, hint=False), transforms=self.transforms())
         return space.uncorrelated() if uncorrelated else space
 
     def clone(self, params, engine=None):
@@ -742,8 +1040,15 @@ class SectionEmulator(_Emulator):
             # and every section of a composite asks for the same background again. Building it
             # each time is what a GPU feels: the background carries cubic splines, and a spline
             # build is a tridiagonal solve, which is a kernel launch that dwarfs the arithmetic.
-            self._analytic_cache[key] = (dict(params), DefaultBackground(
-                BaseEngine(self.clone(self.from_training(dict(params)), engine=BaseEngine))))
+            if self.expansion is None:
+                self._analytic_cache[key] = (dict(params), DefaultBackground(
+                    BaseEngine(self.clone(self.from_training(dict(params)), engine=BaseEngine))))
+            else:
+                # the model's own background (`expansion`): the same clone, with the model's dark energy in place of
+                # the w0wa fluid the plain engine would read off the cosmology
+                user = self.from_training(dict(params))
+                model, table = self._expansion_table(user)
+                self._analytic_cache[key] = (dict(params), model.background(BaseEngine(self.clone(user, engine=BaseEngine)), table))
         return self._analytic_cache[key][1]
 
     # ── the Emulator hooks ────────────────────────────────────────────────────
@@ -852,7 +1157,9 @@ class SectionEmulator(_Emulator):
         not called ``options``: :class:`~cosmoprimo.emulators.tools.Emulator` already keeps the
         engine options under that name, and a method would be shadowed by the attribute.
         """
-        return {'basis': self.basis, 'log': self.log}
+        return {'basis': self.basis, 'log': self.log,
+                # only when given: a file written without it holds what it held before
+                **({} if self.expansion is None else {'expansion': self.expansion})}
 
     def __getstate__(self):
         state = super().__getstate__()
@@ -2006,6 +2313,7 @@ class CosmologyEmulator(_Emulator):
     section = None
     #: files written before the option read back with the behaviour they were trained with
     section_params = False
+    expansion = None
     #: 2: a composite may hold a fourier section, whose divisor changed convention.
     #: 3: the sections are handed the cosmology's own names, so the analytic divisor is built at
     #: the node rather than at the fiducial value of whatever a basis had replaced. A file written
@@ -2013,9 +2321,11 @@ class CosmologyEmulator(_Emulator):
     #: the right one back: the two do not compose.
     version = 3
 
-    def __init__(self, cosmo, space, sections, basis=None, section_params=False, **options):
+    def __init__(self, cosmo, space, sections, basis=None, section_params=False, expansion=None, **options):
         self.cosmo = cosmo
         self.section_params = bool(section_params)
+        # the model whose acoustic angle the basis' ``theta_MC_100`` is (see :class:`SectionEmulator`); the sections hold it too
+        self.expansion = _expansion_spec(expansion)
         # `basis` may be one basis for everything, or a dict keyed by section name for a section
         # that wants its own. The entry under `None` is where the nodes are laid out -- one node
         # set is shared whatever the sections are fitted in -- and defaults to the space's own
@@ -2031,18 +2341,28 @@ class CosmologyEmulator(_Emulator):
         self.basis = _get_basis(per_section.pop(None, None) if given else basis)
         self.sections = {name: _SECTIONS[name](
                              cosmo, space, basis=per_section.get(name, None) if given else basis,
-                             **dict(kwargs))
+                             **({} if self.expansion is None else {'expansion': self.expansion}), **dict(kwargs))
                          for name, kwargs in sections.items()}
         # and they share the analytic divisor: they clone the same fiducial with the same
         # parameters, so the background one of them solves is the background all of them want
         self._analytic_cache = {}
+        self._expansion_memo = {'angle': {}, 'h': {}}
         for section in self.sections.values():
             section._analytic_cache = self._analytic_cache
+            section._expansion_memo = self._expansion_memo
         super().__init__(self.compute, space, **options)
 
     to_training = SectionEmulator.to_training
     from_training = SectionEmulator.from_training
     _theta_kwargs = SectionEmulator._theta_kwargs
+    _expansion_model = SectionEmulator._expansion_model
+    _expansion_key = SectionEmulator._expansion_key
+    _expansion_cache = SectionEmulator._expansion_cache
+    _expansion_angle = SectionEmulator._expansion_angle
+    _expansion_h = SectionEmulator._expansion_h
+    _expansion_batch = SectionEmulator._expansion_batch
+    _prime_expansion = SectionEmulator._prime_expansion
+    prepare_nodes = SectionEmulator.prepare_nodes
     _basis_names = SectionEmulator._basis_names
     _REPLACED = SectionEmulator._REPLACED
     w0pwa = SectionEmulator.w0pwa
@@ -2172,6 +2492,8 @@ class CosmologyEmulator(_Emulator):
                              for name, section in self.sections.items()}
         state['basis'] = self.basis
         state['section_params'] = self.section_params
+        if self.expansion is not None:      # only when given: a file written without it holds what it held before
+            state['expansion'] = self.expansion
         return state
 
     def __setstate__(self, state):
@@ -2180,13 +2502,16 @@ class CosmologyEmulator(_Emulator):
         self.basis = state['basis']
         # absent from a file written before the option: the class default
         self.section_params = bool(state.get('section_params', False))
+        self.expansion = state.get('expansion', None)
         self.sections = {}
         self._analytic_cache = {}
+        self._expansion_memo = {'angle': {}, 'h': {}}
         for name, options in state['sections'].items():
             section = _SECTIONS[name].__new__(_SECTIONS[name])
             section.cosmo, section.space = self.cosmo, self.space
             # the same dict for every section, as in `__init__`
             section._analytic_cache = self._analytic_cache
+            section._expansion_memo = self._expansion_memo
             for key, value in options.items():
                 setattr(section, key, value)
             self.sections[name] = section
@@ -2225,6 +2550,21 @@ def _check_fiducial(emulator, engine):
         if given.shape == trained.shape and not np.allclose(given, trained, rtol=1e-9, atol=0.,
                                                             equal_nan=True):
             differ[name] = (given.tolist(), trained.tolist())
+    # ... and the fixed parameters of the emulator's own expansion (`expansion`), which are no cosmological defaults:
+    # an emulator of SBSS at n = 1/4 must not answer for a cosmology at n = 1/8
+    if getattr(emulator, 'expansion', None) is not None:
+        spec = json.loads(emulator.expansion)
+        spec.pop('model')
+        for name, trained in spec.items():
+            value = engine._cosmology._input_params.get(name, None)
+            if name in varied or value is None:
+                continue
+            try:
+                given = float(value)
+            except (TypeError, ValueError):
+                continue
+            if not np.isclose(given, trained, rtol=1e-9, atol=0.):
+                differ[name] = (given, trained)
     if differ:
         detail = ', '.join(f'{name}={given} against {trained}' for name, (given, trained) in differ.items())
         raise CoverageError(
