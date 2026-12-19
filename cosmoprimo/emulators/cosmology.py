@@ -109,21 +109,26 @@ def _guard(values):
     return np_.where(np_.isfinite(values) & (values != 0.), values, 1.)
 
 
-def _noslip_endpoint_growth(z, cosmo, lnM2_0=0., alpha_K=None):
+def _noslip_endpoint_growth(z, cosmo, lnM2_0=0., alpha_K=None, gate=False):
     """:func:`cosmoprimo.emulators.noslip_endpoint.growth` at the background of *cosmo* (anything that gives the
-    cosmological parameters by name: a cosmology, an engine); the massive neutrinos as one species of their total mass."""
+    cosmological parameters by name: a cosmology, an engine); the massive neutrinos as one species of their total mass.
+    *gate*: on the coarse grid of the model's stability gate (``noslip_endpoint.GATE_GRID``), not the solver's fine one."""
     from . import noslip_endpoint as nse
     h = cosmo['h']
-    return nse.growth(z, lnM2_0, alpha_K=nse.ALPHA_K_DEFAULT if alpha_K is None else alpha_K, h=h, omega_b=cosmo['Omega_b'] * h**2,
+    return nse.growth(z, lnM2_0, alpha_K=nse.ALPHA_K_DEFAULT if alpha_K is None else alpha_K, n_grid=nse.GATE_GRID if gate else None,
+                      h=h, omega_b=cosmo['Omega_b'] * h**2,
                       omega_cdm=cosmo['Omega_cdm'] * h**2, w0=cosmo['w0_fld'], wa=cosmo['wa_fld'], N_ur=cosmo['N_ur'],
-                      m_ncdm=jnp.sum(jnp.atleast_1d(jnp.asarray(cosmo['m_ncdm'], dtype='f8'))), T_cmb=float(cosmo['T_cmb']))
+                      m_ncdm=jnp.sum(jnp.atleast_1d(jnp.asarray(cosmo['m_ncdm'], dtype='f8'))), T_cmb=cosmo['T_cmb'])
 
 
 #: The closed-form growth of a modified-gravity model relative to GR on the same background, by name:
 #: ``(function(z, cosmo, **model parameters) -> (D / D_GR, f / f_GR), the model parameters read at each point)``.
 #: The ``growth`` option of :class:`FourierEmulator` multiplies the analytic GR growth of the divisor by it, so that
 #: the interpolant is left with what the model's own growth does not carry.
-MODIFIED_GROWTH = {'noslip_endpoint': (_noslip_endpoint_growth, ('lnM2_0',))}
+#: 'noslip_endpoint' solves on the fine grid (the files of 17 and 18 December 2026); 'noslip_endpoint_gate' on the gate's
+#: grid: the same growth to 2e-4, 13 times fewer sequential steps. A file is read with the model it was fitted with.
+MODIFIED_GROWTH = {'noslip_endpoint': (_noslip_endpoint_growth, ('lnM2_0',)),
+                   'noslip_endpoint_gate': (functools.partial(_noslip_endpoint_growth, gate=True), ('lnM2_0',))}
 #: The redshifts a modified growth is tabulated at, once a point: uniform in ln(1 + z) up to z = 30 (1 beyond). It is
 #: read linearly between them, at training and at prediction alike.
 _MODIFIED_GROWTH_Z = np.expm1(np.linspace(0., np.log(31.), 384))

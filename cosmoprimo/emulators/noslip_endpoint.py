@@ -306,12 +306,15 @@ def _run(lnM2_0, alpha_K=None, eta=None, with_eft=False, with_growth=False, chun
     if bad:
         raise TypeError('unexpected argument(s) {}; expected one of {}'.format(sorted(bad), list(_COSMO_KEYS)))
     cosmo = {**_COSMO_DEFAULTS, **cosmo}
-    static = tuple(float(cosmo[name]) for name in ('deg_ncdm', 'T_ncdm', 'T_cmb'))
+    # deg_ncdm, T_ncdm and T_cmb are constants of a compiled solver; a traced T_cmb (a pipeline that hands every parameter
+    # of the cosmology as a traced value, fixed ones included) goes through the traced branch as it is
+    traced_T_cmb = use_jax(cosmo['T_cmb'], tracer_only=True)
+    static = (float(cosmo['deg_ncdm']), float(cosmo['T_ncdm']), cosmo['T_cmb'] if traced_T_cmb else float(cosmo['T_cmb']))
     with_omega_ncdm, with_Omega_smg = cosmo['omega_ncdm'] is not None, cosmo['Omega_smg'] is not None
     if alpha_K is None:
         alpha_K = ALPHA_K_DEFAULT
     args = [lnM2_0, alpha_K] + [cosmo[name] for name in _COSMO_ARRAYS] + [cosmo['omega_ncdm'] if with_omega_ncdm else 0., cosmo['Omega_smg'] if with_Omega_smg else 0.]
-    traced = use_jax(*args, tracer_only=True)
+    traced = traced_T_cmb or use_jax(*args, tracer_only=True)
     eta_shape = None
     if eta is not None:
         eta = np.asarray(eta, dtype='f8')
@@ -389,7 +392,7 @@ def stable(lnM2_0, alpha_K=ALPHA_K_DEFAULT, **cosmo):
     return s['history'] & (xnp.asarray(alpha_K) > 0.) & (s['min_alpha_cs2'] > 0.) & (s['max_alpha_B'] < ALPHA_B_MAX)
 
 
-def growth(z, lnM2_0, alpha_K=ALPHA_K_DEFAULT, **cosmo):
+def growth(z, lnM2_0, alpha_K=ALPHA_K_DEFAULT, n_grid=None, **cosmo):
     r"""
     The closed-form linear growth of the model relative to GR on the same background, at the redshifts ``z`` (a fixed
     numpy grid): :math:`(D / D_{\rm GR}, f / f_{\rm GR})`, from the growth equation with
@@ -401,8 +404,15 @@ def growth(z, lnM2_0, alpha_K=ALPHA_K_DEFAULT, **cosmo):
     percentile, and :math:`f \sigma_8` to 0.01% and 0.05%, where the modification itself is 4.5% and 18%; an emulator
     that divides by it fits that remainder. Below :math:`k \simeq 0.01\,{\rm Mpc}^{-1}` the response is scale dependent
     and it is not the whole of it. The inputs broadcast and ``z``'s shape comes last; 1 where no history is found.
+
+    ``n_grid``: the solver's grid ``(n_early, n_late)``; default the fine one, ``(N_EARLY, N_LATE)``. On
+    :data:`GATE_GRID`, the grid of :func:`stable`, the ratios differ from the fine grid's by 2e-5 to 2e-4, smoothly
+    in the parameters (the grid is fixed in ln a), at 13 times fewer sequential steps: as good a divisor, and what a
+    sampler on a GPU can afford (0.7 s a batch on the fine grid whatever the batch, 2026-12-18). A file is read
+    with the grid it was fitted with: the two are two growth models of an emulator (``emulators.cosmology.MODIFIED_GROWTH``).
     """
-    s = _run(lnM2_0, alpha_K=alpha_K, eta=-np.log1p(np.asarray(z, dtype='f8')), with_growth=True, **cosmo)
+    n_grid = (N_EARLY, N_LATE) if n_grid is None else tuple(int(n) for n in n_grid)
+    s = _run(lnM2_0, alpha_K=alpha_K, eta=-np.log1p(np.asarray(z, dtype='f8')), with_growth=True, n_grid=n_grid, **cosmo)
     return s['growth_D'], s['growth_f']
 
 
