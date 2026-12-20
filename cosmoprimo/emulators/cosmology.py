@@ -1672,7 +1672,16 @@ class BackgroundEmulator(SectionEmulator):
                 if by_ratio:
                     # the analytic background of THIS cosmology, the one the node values were divided by when
                     # they were fitted (`scaling`); built from the parameters, no Boltzmann call
-                    self._analytic = DefaultBackground(AnalyticEngine(engine._cosmology.clone(engine=AnalyticEngine)))
+                    if emulator.expansion is None:
+                        self._analytic = DefaultBackground(AnalyticEngine(engine._cosmology.clone(engine=AnalyticEngine)))
+                    else:
+                        # an expansion of its own (`expansion`): the model's background, from the solution the prediction
+                        # already holds (`_expansion_table`, by the parameters `source` read). The w0wa closed form is
+                        # not this model's: the ratio to it is not 1 at the first positive node (0.4 to 3.4% low for
+                        # SBSS gravity inside its cut), and carried to z = 0 it left every distance below that node
+                        # wrong by as much (a supernova sample: 2 to 67 in chi2; BAO at the nodes: nothing).
+                        model, table = emulator._expansion_table(engine._predicted_params)
+                        self._analytic = model.background(AnalyticEngine(engine._cosmology.clone(engine=AnalyticEngine)), table)
                     for name in by_ratio:
                         ratio = values[f'{prefix}{name}'] / _guard(getattr(self._analytic, name)(emulator.z))
                         self._interp[name] = Interpolator1D(emulator.z, ratio[..., nearest])
@@ -2626,6 +2635,9 @@ def emulated_engine(emulator, violation=None):
                         params[name] = engine._get_sigma8_fid()
                     else:
                         raise
+            # kept for the sections that need the point itself (the background's reference between its redshift nodes for
+            # an emulator with an `expansion`): the same objects, a traced solution being found by the identity of its h
+            engine._predicted_params = params
             if violation == 'clip':
                 engine._predicted, engine.violations = emulator.predict_in_box(**params)
             elif violation == emulator.violation:
