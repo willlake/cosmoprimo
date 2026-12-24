@@ -66,6 +66,29 @@ _noslip_endpoint_models = ('noslip_endpoint', 'no_slip_endpoint')
 NOSLIP_ENDPOINT_SKIP_STABILITY = 'yes'
 
 
+# The non-minimal Yukawa model (DESI-DR2-MG YukawaBasis/Nonminimal_Yukawa_basis.md, YukawaBasis/plan.md; 2026-12-23),
+# gravity_model='nonminimal_yukawa': alpha_B = -alpha_M, alpha_T = 0, c_s^2 = 1, alpha_t = a_t0 Omega_phi(a) and
+# k_star = kappa0 aH; the scalar is the dark energy and its density is derived (cosmoprimo.emulators.nonminimal_yukawa).
+# It is not one of mochi_class' own models: MochiClassEngine._assemble_nonminimal_yukawa_params solves the history
+# for the call's densities and hands it over as arrays (mochi_class' gravity_model = stable_params: M_*^2 - 1, D_kin,
+# c_s^2; expansion_model = rho_de: the scalar's density). Scalar inputs:
+#   a_t0        the strength, >= 0 (0 is GR, run at nonminimal_yukawa.A_T0_MIN)
+#   a_t0_frac   in its place: the strength as a fraction of the edge of its box, a_t0 = a_t0_frac (2 + kappa0 / 75)
+#               (nonminimal_yukawa.a_t0_max): the box is a rectangle in (a_t0_frac, lnkappa0), which is what an
+#               emulator's nodes need, as hill_valley's mfrac_smg
+#   lnkappa0    ln(k_star / aH), the sampled form; or kappa0 itself
+_nonminimal_yukawa_input_names = ('a_t0', 'a_t0_frac', 'lnkappa0', 'kappa0')
+_nonminimal_yukawa_models = ('nonminimal_yukawa', 'nmyk')
+#: What mochi_class is told for the model, unless the call sets the key. GR before z = 99 (the modification is below
+#: 1e-9 there). The stability tests of the perturbations stay on, from a = 0.01. The MATHEMATICAL stability test (the
+#: scalar's homogeneous solutions growing faster than exp_rate_smg H0) is off: next to a_t0 = 0 it misfires on a
+#: deterministic 1% of the models (2 of 245 on the strip a_t0 <= 0.03 of the production box, 2026-12-23: "faster than
+#: 1.00*H0" at a_t0 = 1e-4 and 1e-3, where every coefficient is below 1e-6), and what is computed is the same with it
+#: on or off wherever it passes.
+NONMINIMAL_YUKAWA_SETTINGS = dict(method_gr_smg='on', z_gr_smg=99., skip_stability_tests_smg='no', a_min_stability_test_smg=1e-2,
+                                  skip_math_stability_smg='yes', pert_initial_conditions_smg='zero', method_qs_smg='automatic')
+
+
 def sbss_u_ref(tu):
     """``u = 1e-7 sinh(t_u)``, the sampling variable of arXiv:2611.07035 (its eq. C.2)."""
     return 1e-7 * np.sinh(tu)
@@ -159,7 +182,7 @@ class MochiClassEngine(classy.ClassEngine):
         name for names in _parameters_smg_names.values() for name in names) | frozenset(
         ('r_smg', 'm_smg', 'mfrac_smg', 'dlnm2_max', 'dlnm2_early_max', 'a_early', 'c_M_max',
          'pert_ic_tolerance_smg', 'skip_stability_tests_smg', 'output_background_smg', 'a_min_stability_test_smg')) | frozenset(_sbss_input_names) | frozenset(
-        _noslip_endpoint_input_names)
+        _noslip_endpoint_input_names) | frozenset(_nonminimal_yukawa_input_names) | frozenset(('skip_math_stability_smg',))
 
     def _set_classy(self, params):
 
@@ -213,9 +236,16 @@ class MochiClassEngine(classy.ClassEngine):
         gravity_model = params.get('gravity_model', None)
         self._sbss = None
         self._noslip_endpoint = None
+        self._nonminimal_yukawa = None
         self._smg_table_file = None
         if gravity_model is not None and str(gravity_model).lower() in ('sbss', 'softly_broken_shift_symmetry'):
             return self._assemble_sbss_params(params)
+        if gravity_model is not None and str(gravity_model).lower() in _nonminimal_yukawa_models:
+            # the model becomes arrays of mochi_class' stable basis and its own expansion: nothing below applies
+            return self._assemble_nonminimal_yukawa_params(params)
+        if any(name in params for name in _nonminimal_yukawa_input_names):
+            raise CosmologyInputError('{} are inputs of gravity_model="nonminimal_yukawa", not of {!r}'.format(
+                                      ', '.join(name for name in _nonminimal_yukawa_input_names if name in params), gravity_model))
         if gravity_model is not None and str(gravity_model).lower() in _noslip_endpoint_models:
             # the model becomes a table, and the call goes on as mochi_class' own external_alphas (the w0wa block below)
             params = self._assemble_noslip_endpoint_params(params)
@@ -395,6 +425,72 @@ def _assemble_noslip_endpoint_params(self, params):
     return params
 
 
+def _assemble_nonminimal_yukawa_params(self, params):
+    r"""
+    The non-minimal Yukawa model, ``gravity_model='nonminimal_yukawa'`` (``cosmoprimo.emulators.nonminimal_yukawa``):
+    solve the scalar's history for this call's densities and hand it to mochi_class as arrays,
+    ``gravity_model = stable_params`` (:math:`M_\ast^2 - 1`, :math:`D_{\rm kin}`, :math:`c_s^2 = 1` on a
+    :math:`\ln a` grid, the braiding today in ``parameters_smg``) with ``expansion_model = rho_de`` (the scalar's
+    density, which is all of the dark energy: no cosmological constant, no fluid).
+
+    - ``a_t0`` (the strength, :math:`\alpha_t = a_{t0} \Omega_\phi`, :math:`\geq 0`) or ``a_t0_frac``
+      (:math:`a_{t0} / (2 + \kappa_0 / 75)`, its fraction of the edge of the model's box): one required.
+    - ``lnkappa0`` or ``kappa0`` (one required): :math:`k_\star = \kappa_0 a H`.
+    - The background is the model's own: ``w0_fld``, ``wa_fld`` away from (-1, 0), ``parameters_smg``,
+      ``expansion_smg`` or a table file are refused. At most one massive-neutrino mass.
+    - :data:`NONMINIMAL_YUKAWA_SETTINGS` unless the call sets the key.
+
+    The inputs and the numbers of the solve are kept in ``self._nonminimal_yukawa``. Nothing here limits the inputs
+    to the prior's box (``nonminimal_yukawa.stable``): the solver either finds the smooth history or raises.
+    """
+    from .emulators import nonminimal_yukawa as nmy
+    params = dict(params)
+    given = {name: params.pop(name) for name in _nonminimal_yukawa_input_names if name in params}
+    if ('a_t0' in given) == ('a_t0_frac' in given):
+        raise CosmologyInputError('gravity_model="nonminimal_yukawa" takes one of a_t0 (the strength) and a_t0_frac (its fraction of the edge)')
+    if ('kappa0' in given) == ('lnkappa0' in given):
+        raise CosmologyInputError('gravity_model="nonminimal_yukawa" takes one of lnkappa0 and kappa0 (k_star / aH)')
+    for name in ('parameters_smg', 'smg_file_name', 'expansion_smg'):
+        if name in params:
+            raise CosmologyInputError('gravity_model="nonminimal_yukawa" takes a_t0 and lnkappa0, not {}'.format(name))
+    expansion_model = params.get('expansion_model', 'rho_de')
+    if str(expansion_model) != 'rho_de' or float(params.get('Omega_fld', 0.)) or float(params.get('Omega_Lambda', 0.)):
+        raise CosmologyInputError('gravity_model="nonminimal_yukawa" derives its own expansion (expansion_model="rho_de", no fluid, '
+                                  'no cosmological constant), got {!r}, Omega_fld = {}, Omega_Lambda = {}'.format(
+                                  expansion_model, params.get('Omega_fld', 0.), params.get('Omega_Lambda', 0.)))
+    p = self._params
+    if float(p['w0_fld']) != -1. or float(p['wa_fld']) != 0.:
+        raise CosmologyInputError('gravity_model="nonminimal_yukawa" has no w0_fld, wa_fld: the scalar is the dark energy, got '
+                                  'w0_fld = {}, wa_fld = {}'.format(p['w0_fld'], p['wa_fld']))
+    kappa0 = float(given['kappa0']) if 'kappa0' in given else float(np.exp(float(given['lnkappa0'])))
+    a_t0 = float(given['a_t0']) if 'a_t0' in given else float(given['a_t0_frac']) * float(nmy.a_t0_max(kappa0))
+    if not (a_t0 >= 0. and np.isfinite(a_t0) and kappa0 > 0. and np.isfinite(kappa0)):
+        raise CosmologyInputError('gravity_model="nonminimal_yukawa" needs a_t0 >= 0 and kappa0 > 0, got a_t0 = {}, kappa0 = {}'.format(a_t0, kappa0))
+    h = float(p['h'])
+    m_ncdm = np.ravel(np.asarray(p['m_ncdm'], dtype='f8')) if self['N_ncdm'] else np.zeros(0)
+    if m_ncdm.size and not np.allclose(m_ncdm, m_ncdm[0], rtol=1e-12, atol=0.):
+        raise CosmologyInputError('gravity_model="nonminimal_yukawa": the history is solved with one massive-neutrino mass, got m_ncdm = {}'.format(m_ncdm))
+    T_ncdm = np.ravel(np.asarray(p['T_ncdm_over_cmb'], dtype='f8'))
+    cosmo = dict(h=h, omega_b=float(p['Omega_b']) * h**2, omega_cdm=float(p['Omega_cdm']) * h**2,
+                 N_ur=float(p['N_ur']), T_cmb=float(p['T_cmb']), m_ncdm=float(m_ncdm[0]) if m_ncdm.size else 0., deg_ncdm=float(m_ncdm.size),
+                 T_ncdm=float(T_ncdm[0]) if (m_ncdm.size and T_ncdm.size) else nmy.T_NCDM_DEFAULT)
+    try:
+        model = nmy.solve(a_t0, kappa0, **cosmo)
+    except ValueError as exc:
+        raise CosmologyInputError(str(exc)) from exc
+    funcs, alpha_B0 = nmy.tables(model)
+    for name in ('w0_fld', 'wa_fld', 'cs2_fld', 'use_ppf', 'fluid_equation_of_state'):
+        params.pop(name, None)
+    params.update(Omega_Lambda=0., Omega_fld=0., Omega_smg=-1., gravity_model='stable_params', expansion_model='rho_de', expansion_smg=0.5,
+                  lna_smg=funcs['x'], Delta_M2=funcs['Delta_M2'], D_kin=funcs['D_kin'], cs2=funcs['cs2'],
+                  lna_de=funcs['x'], de_evo=funcs['rho_de'], parameters_smg=alpha_B0)
+    for name, value in NONMINIMAL_YUKAWA_SETTINGS.items():
+        params.setdefault(name, value)
+    self._nonminimal_yukawa = dict(a_t0=a_t0, kappa0=kappa0, cosmo=cosmo, alpha_t0=float(model['T'][-1]), kstar0=float(model['kstar'][-1]),
+                                   alpha_B0=alpha_B0, steps=len(model['steps']), residual=float(model['residual']), model=model)
+    return params
+
+
 def _assemble_sbss_params(self, params):
     r"""
     Softly Broken Shift Symmetric gravity (arXiv:2611.07035), ``gravity_model='sbss'``: lay the scalar inputs
@@ -559,6 +655,7 @@ def _sbss_u_ref_of_pivot(params, parameters_smg, n, tu_star, tol=1e-9):
 
 MochiClassEngine._assemble_sbss_params = _assemble_sbss_params
 MochiClassEngine._assemble_noslip_endpoint_params = _assemble_noslip_endpoint_params
+MochiClassEngine._assemble_nonminimal_yukawa_params = _assemble_nonminimal_yukawa_params
 
 
 def _flatarray(func):
@@ -616,13 +713,16 @@ class Background(classy.BaseClassBackground, mochiclass.Background):
         super(Background, self).__init__(engine)
         # Softly Broken Shift Symmetric gravity: the model inputs (n, r, u_ref, f_ini), None for any other model
         self._sbss = getattr(engine, '_sbss', None)
+        self._nonminimal_yukawa = getattr(engine, '_nonminimal_yukawa', None)
 
     @property
     def tabulated_de(self):
         """Whether the dark energy of this cosmology is NOT a :math:`(w_0, w_a)` fluid, so that a code which
         integrates growth on the background (fkptjax) needs it as a table, :meth:`de_interpolators`, in place of
-        ``w0_fld``, ``wa_fld``: true for ``gravity_model='sbss'``, whose scalar is the dark energy."""
-        return self._sbss is not None
+        ``w0_fld``, ``wa_fld``: true for ``gravity_model='sbss'`` and ``'nonminimal_yukawa'``, whose scalar is the
+        dark energy (for the latter :math:`\Lambda` to :math:`a_{t0} / \kappa_0^2`: 1% in :math:`w` at the corner of
+        its box, :math:`10^{-4}` and less over most of it)."""
+        return self._sbss is not None or self._nonminimal_yukawa is not None
 
     def sbss_pivot(self):
         r"""
@@ -671,6 +771,10 @@ class Background(classy.BaseClassBackground, mochiclass.Background):
         if eta is None:
             eta = np.linspace(xnow - 0.2, 0., 512)
         eta = np.asarray(eta, dtype='f8').ravel()
+        if self._nonminimal_yukawa is not None:
+            # the scalar's density as it was handed to mochi_class (see eft_interpolators)
+            from .emulators import nonminimal_yukawa as nmy
+            return nmy.de_interpolators(self._nonminimal_yukawa['model'], eta=eta)
         table = self.table()
         names = table.dtype.names or ()
         for name in ('(.)rho_smg', '(.)p_smg'):
@@ -947,6 +1051,17 @@ class Background(classy.BaseClassBackground, mochiclass.Background):
         eta = np.unique(np.asarray(eta, dtype='f8').ravel())  # sorted, strictly increasing
         if eta.size < 2:
             raise ValueError('eta grid must contain at least 2 distinct points, got {:d}'.format(eta.size))
+        if self._nonminimal_yukawa is not None and representation == 'finite':
+            # The non-minimal Yukawa model's source is its design, in closed form: h1 = 1 / M_*^2, D0 = k_star^2, N3 = 1,
+            # N5 = 1 + alpha_t (cosmoprimo.emulators.nonminimal_yukawa, from the history this engine was given). The
+            # table of mochi_class gives the same mu(k, a) (to 4e-6 where mu - 1 is 0.14, 2.5e-4 where it is 5.9), but
+            # as D0, N3, N5 each times c_s^2 D_kin, which is proportional to a_t0 / kappa0^4: next to a_t0 = 0 the three
+            # are ratios of numbers at mochi_class' round-off (3% scatter at a_t0 = 1e-6), and a pt emulator that fits
+            # the source over the box (the bispectrum's per-triangle kernels read it) needs it smooth to the wall.
+            from .emulators import nonminimal_yukawa as nmy
+            values = nmy.eft_finite_coefficients(self._nonminimal_yukawa['model'], eta)
+            names = {'h1': 'eftde_h1_interp', 'D0': 'eftde_d0_interp', 'N3': 'eftde_n3_interp', 'N5': 'eftde_n5_interp'}
+            return {key: CubicSpline(eta, values[name], extrapolate=extrapolate) for name, key in names.items()}
         midpoints = (eta[1:] + eta[:-1]) / 2.
         if representation == 'finite':
             names = {'h1': 'eftde_h1_interp', 'D0': 'eftde_d0_interp', 'N3': 'eftde_n3_interp', 'N5': 'eftde_n5_interp'}
