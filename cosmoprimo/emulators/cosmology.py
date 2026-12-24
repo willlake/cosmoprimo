@@ -709,10 +709,17 @@ class SectionEmulator(_Emulator):
         model, values, radiation = self._expansion_model(params)
         h = params['h']
         if use_jax(h, *params.values(), tracer_only=True):
-            kept = self._expansion_cache('traced').get(id(h), None)
+            traced = self._expansion_cache('traced')
+            kept = traced.get(id(h), None)
             if kept is not None and kept[0] is h:
                 return model, kept[1]
-            return model, model.table(h, params['omega_b'], params['omega_cdm'], values, radiation)
+            # no angle was asked at this point (a basis without the angle: a file of the distances alone): one solution,
+            # kept for the other sections and for the reader of the background as the angle's would be
+            table = model.table(h, params['omega_b'], params['omega_cdm'], values, radiation)
+            if len(traced) >= 16:
+                traced.clear()
+            traced[id(h)] = (h, table)
+            return model, table
         cache = self._expansion_cache('table')
         key = self._expansion_key(h, params, values, radiation)
         if key not in cache:
